@@ -58,6 +58,19 @@ test('fatura: fechamento no dia 31 em fevereiro usa o último dia do mês', () =
   assert.equal(C.invoiceMonthFor(c, '2027-02-28'), '2027-03');
 });
 
+test('data sugerida para lançar numa fatura sempre cai nessa fatura', () => {
+  // card fecha dia 5: fatura 2026-12 recebe compras de 05/11 a 04/12
+  assert.equal(C.invoiceDateFor(card, '2026-12', '2026-12-01'), '2026-12-01'); // fatura atual → hoje
+  assert.equal(C.invoiceDateFor(card, '2027-01', '2026-12-01'), '2026-12-05'); // futura → 1º dia do período
+  assert.equal(C.invoiceDateFor(card, '2026-11', '2026-12-01'), '2026-11-04'); // passada → véspera do fechamento
+  const c1 = { id: 'd1', closing_day: 1, due_day: 10 };
+  assert.equal(C.invoiceDateFor(c1, '2027-03', '2027-05-10'), '2027-02-28'); // véspera atravessa o mês
+  const c31 = { id: 'd31', closing_day: 31, due_day: 10 };
+  for (const [ym, hoje] of [['2027-03', '2027-01-15'], ['2027-02', '2027-02-10'], ['2027-02', '2027-06-01'], ['2027-03', '2027-02-28']]) {
+    assert.equal(C.invoiceMonthFor(c31, C.invoiceDateFor(c31, ym, hoje)), ym);
+  }
+});
+
 test('vencimento no mesmo mês ou no seguinte', () => {
   assert.equal(C.dueDate(card, '2026-12'), '2026-12-12');
   assert.equal(C.dueDate(cardLate, '2026-12'), '2027-01-07');

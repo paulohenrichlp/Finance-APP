@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 const S = { accounts: [], categories: [], cards: [], transactions: [] };
 const ui = { month: C.monthOf(C.todayStr()), txFilter: 'all', search: '', reportType: 'expense' };
 
@@ -215,8 +215,8 @@ function renderHome() {
     <h2>Saldo em contas</h2>
     <div class="big ${total < 0 ? 'expense' : ''}">${brl(total)}</div>
     <div class="grid2" style="margin-top:12px">
-      <div class="stat"><div class="small muted">Receitas em ${monthLabel(ym).split(' ')[0]}</div><div class="v income">${brl(mt.income)}</div></div>
-      <div class="stat"><div class="small muted">Despesas em ${monthLabel(ym).split(' ')[0]}</div><div class="v expense">${brl(mt.expense)}</div></div>
+      <button class="stat tap" data-action="home-list" data-k="income"><div class="small muted">Receitas em ${monthLabel(ym).split(' ')[0]}</div><div class="v income">${brl(mt.income)}</div></button>
+      <button class="stat tap" data-action="home-list" data-k="expense"><div class="small muted">Despesas em ${monthLabel(ym).split(' ')[0]}</div><div class="v expense">${brl(mt.expense)}</div></button>
     </div>
   </div>
 
@@ -423,19 +423,43 @@ function render() {
 }
 
 // ---------- formulário de lançamento ----------
-function txForm(existing) {
+// Lançamento novo já preparado conforme a tela aberta (filtro de Lançamentos ou fatura de um cartão).
+function txPreset() {
+  const [name, ...args] = location.hash.replace(/^#\/?/, '').split('/');
+  if (name === 'fatura') {
+    const c = activeCards().find((x) => x.id === args[0]);
+    if (!c) return {};
+    const ym = args[1] || C.invoiceMonthFor(c, today());
+    return { type: 'expense', source: 'card:' + c.id, date: C.invoiceDateFor(c, ym, today()) };
+  }
+  if (name !== 'lancamentos') return {};
+  const lastCard = (localStorage.getItem('financas.lastSource') || '').match(/^card:(.+)$/)?.[1];
+  const card = activeCards().find((c) => c.id === lastCard) || activeCards()[0];
+  return {
+    income: { type: 'income' },
+    expense: { type: 'expense' },
+    card: card ? { type: 'expense', source: 'card:' + card.id } : { type: 'expense' },
+    transfer: { type: 'transfer' },
+    pending: { type: 'expense', paid: false, accountOnly: true },
+  }[ui.txFilter] || {};
+}
+
+function txForm(existing, preset = {}) {
   const editing = !!existing;
   if (existing?.type === 'card_payment') return payForm(existing.card_id, existing.invoice_month, existing);
   if (!activeAccounts().length && !activeCards().length) { toast('Crie uma conta primeiro'); return accountForm(); }
   const last = localStorage.getItem('financas.lastSource');
+  const defaultAcc = 'acc:' + (activeAccounts().find((a) => a.kind === 'corrente') || activeAccounts()[0])?.id;
+  const { accountOnly, ...pre } = preset;
   const f = existing ? {
     ...existing, source: existing.card_id ? 'card:' + existing.card_id : 'acc:' + existing.account_id,
   } : {
     type: 'expense', amount: 0, description: '', category_id: null, date: today(), paid: true, notes: '',
-    source: last && (byId('accounts', last.slice(4)) || byId('cards', last.slice(5))) ? last
-      : 'acc:' + (activeAccounts().find((a) => a.kind === 'corrente') || activeAccounts()[0])?.id,
+    source: last && (byId('accounts', last.slice(4)) || byId('cards', last.slice(5))) ? last : defaultAcc,
     to_account_id: activeAccounts()[1]?.id, installments: 1, repeat: 1,
+    ...pre,
   };
+  if (accountOnly && !f.source?.startsWith('acc:')) f.source = defaultAcc;
 
   const sourceOptions = () => {
     const a = activeAccounts().map((x) => `<option value="acc:${x.id}">🏦 ${esc(x.name)}</option>`).join('');
@@ -722,6 +746,7 @@ const actions = {
   go: (d) => { location.hash = d.href; },
   month: (d) => { ui.month = C.addMonthsYm(ui.month, Number(d.d)); render(); },
   'tx-filter': (d) => { ui.txFilter = d.k; render(); },
+  'home-list': (d) => { ui.month = C.monthOf(today()); ui.txFilter = d.k; ui.search = ''; location.hash = '#/lancamentos'; },
   'report-type': (d) => { ui.reportType = d.k; render(); },
   'cat-drill': (d) => { ui.search = d.id ? catOf(d.id).name : ''; ui.txFilter = ui.reportType; location.hash = '#/lancamentos'; },
   'edit-tx': (d) => { const t = byId('transactions', d.id); if (t) txForm(t); },
@@ -792,7 +817,7 @@ document.addEventListener('submit', async (e) => {
   }
 });
 
-$('#btn-add').addEventListener('click', () => (onboarded() ? txForm() : toast('Toque em Começar primeiro')));
+$('#btn-add').addEventListener('click', () => (onboarded() ? txForm(null, txPreset()) : toast('Toque em Começar primeiro')));
 $('#btn-settings').addEventListener('click', () => { location.hash = '#/ajustes'; });
 $('#sheet-backdrop').addEventListener('click', closeSheet);
 window.addEventListener('hashchange', () => { closeSheet(); render(); });

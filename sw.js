@@ -1,6 +1,6 @@
 // Service worker: guarda os arquivos do app para abrir sem internet.
 // Ao mudar qualquer arquivo, aumente a versão para o iPhone baixar a nova.
-const CACHE = 'financas-v1.0.1';
+const CACHE = 'financas-v1.0.2';
 const FILES = ['./', './index.html', './css/styles.css', './js/app.js', './js/core.js', './js/db.js', './js/sync.js',
   './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 

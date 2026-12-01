@@ -97,6 +97,21 @@ export function invoiceMonthFor(card, purchaseDate) {
 }
 
 /**
+ * Data sugerida para um lançamento novo na fatura ym.
+ * A fatura recebe compras de [fechamento anterior, fechamento dela). Se hoje estiver
+ * nesse período, usa hoje; fatura passada → véspera do fechamento; fatura futura → 1º dia do período.
+ */
+export function invoiceDateFor(card, ym, today = todayStr()) {
+  const start = closingDate(card, addMonthsYm(ym, -1));
+  const end = closingDate(card, ym);
+  if (today < start) return start;
+  if (today < end) return today;
+  const { y, m, d } = parseYmd(end);
+  const prev = new Date(Date.UTC(y, m - 1, d - 1));
+  return ymd(prev.getUTCFullYear(), prev.getUTCMonth() + 1, prev.getUTCDate());
+}
+
+/**
  * Gera os lançamentos de uma compra/lançamento, com parcelas (cartão) ou repetição mensal.
  * base: { type, amount, date, description, category_id, account_id, card_id, ... }
  * opts: { installments = 1, repeatMonths = 1, card, newId, today }

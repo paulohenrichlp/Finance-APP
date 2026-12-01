@@ -116,5 +116,39 @@ await page.waitForTimeout(2500);
 remote = await (await fetch('http://localhost:5600/__db')).json();
 console.log('servidor transações:', remote.transactions.length, 'dot:', await page.locator('#sync-dot').getAttribute('class'));
 await page.click('#btn-settings'); await page.waitForTimeout(200); await shot('08-ajustes');
+
+// 10) atalhos do início e "+" preparado conforme a tela
+const assert = (await import('node:assert/strict')).default;
+const go = async (h) => { // passa por outra rota para sempre disparar hashchange (fecha a folha aberta)
+  await page.evaluate((x) => { location.hash = x === '#/inicio' ? '#/cartoes' : '#/inicio'; }, h); await page.waitForTimeout(150);
+  await page.evaluate((x) => { location.hash = x; }, h); await page.waitForTimeout(250);
+};
+const formState = () => page.evaluate(() => ({
+  type: document.querySelector('#f-type button.on')?.dataset.t, src: document.querySelector('#f-src')?.value,
+  paid: document.querySelector('#f-paid')?.checked, date: document.querySelector('#f-date')?.value }));
+const chipOn = () => page.locator('.chip.on').getAttribute('data-k');
+for (const k of ['income', 'expense']) {
+  await go('#/inicio'); await page.click(`.stat[data-k=${k}]`); await page.waitForTimeout(250);
+  assert.equal(await page.evaluate(() => location.hash), '#/lancamentos'); assert.equal(await chipOn(), k);
+  await page.click('#btn-add'); assert.equal((await formState()).type, k, `+ em ${k}`);
+}
+await go('#/lancamentos'); await page.click('[data-k=transfer]'); await page.click('#btn-add');
+assert.equal((await formState()).type, 'transfer');
+await go('#/lancamentos'); await page.click('[data-k=pending]'); await page.click('#btn-add');
+let fs = await formState(); assert.equal(fs.type, 'expense'); assert.equal(fs.paid, false); assert.ok(fs.src.startsWith('acc:'), 'pendente usa conta');
+await go('#/lancamentos'); await page.click('[data-k=card]'); await page.click('#btn-add');
+fs = await formState(); assert.equal(fs.type, 'expense'); assert.ok(fs.src.startsWith('card:'), 'filtro cartão usa cartão');
+s = await S(); const nu = s.cards[0];
+const curYm = await page.evaluate((c) => window.__financas.C.invoiceMonthFor(c, window.__financas.C.todayStr()), nu);
+const nextYm = await page.evaluate(([c, y]) => window.__financas.C.addMonthsYm(y, 1), [nu, curYm]);
+await go(`#/fatura/${nu.id}/${nextYm}`); await page.click('#btn-add');
+fs = await formState(); assert.equal(fs.src, 'card:' + nu.id);
+await typeAmount('#f-amount', '2500'); await page.fill('#f-desc', 'Na fatura seguinte'); await page.click('#f-save');
+await page.waitForFunction(() => window.__financas.S.transactions.some((t) => t.description === 'Na fatura seguinte'));
+s = await S(); const novo = s.transactions.find((t) => t.description === 'Na fatura seguinte');
+assert.equal(novo.invoice_month, nextYm, 'compra caiu na fatura que estava aberta');
+await go(`#/fatura/${nu.id}/${nextYm}`);
+assert.equal(await page.locator('main li:has-text("Na fatura seguinte")').count(), 1);
+console.log('atalhos e + contextual: ok', { fatura: nextYm, data: fs.date });
 console.log('ERROS:', errors);
 await browser.close();

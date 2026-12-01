@@ -51,6 +51,9 @@ main { padding: 12px 14px; max-width: 640px; margin: 0 auto; outline: none; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .stat { background: var(--bg); border-radius: 10px; padding: 10px; }
 .stat .v { font-weight: 700; font-size: 18px; }
+button.stat.tap { display: block; position: relative; border: 0; font: inherit; color: inherit; text-align: left; width: 100%; padding-right: 22px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button.stat.tap::after { content: '›'; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font-size: 20px; color: var(--muted, #9aa0a6); }
+button.stat.tap:active { opacity: .6; }
 
 .month-nav { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 2px 0 12px; }
 .month-nav button { border: 0; background: var(--card); border: 1px solid var(--line); width: 36px; height: 36px; border-radius: 50%; cursor: pointer; font-size: 18px; }
