@@ -1,7 +1,9 @@
 // Servidor que imita o Supabase (auth + PostgREST mínimo) e também serve o app em /app
 import http from 'node:http'; import fs from 'node:fs'; import path from 'node:path';
 const ROOT = process.argv[2]; const PORT = 5600;
-const db = { accounts: new Map(), categories: new Map(), cards: new Map(), transactions: new Map() };
+const db = { accounts: new Map(), categories: new Map(), cards: new Map(), transactions: new Map(), goals: new Map(), goal_entries: new Map() };
+// "--sem-objetivos" simula um Supabase em que o schema.sql novo ainda não foi rodado
+if (process.argv.includes('--sem-objetivos')) { delete db.goals; delete db.goal_entries; }
 const UID = 'user-1'; let clock = 0;
 const stamp = () => new Date(Date.UTC(2026, 0, 1) + (++clock) * 1000).toISOString();
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };

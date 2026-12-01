@@ -2,14 +2,21 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.2';
-const S = { accounts: [], categories: [], cards: [], transactions: [] };
-const ui = { month: C.monthOf(C.todayStr()), txFilter: 'all', search: '', reportType: 'expense' };
+const VERSION = '1.0.3';
+const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
+// hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
+const HIDE_KEY = 'financas.hideValues';
+const readHide = () => { try { return localStorage.getItem(HIDE_KEY) === '1'; } catch { return false; } };
+const ui = { month: C.monthOf(C.todayStr()), txFilter: 'all', search: '', reportType: 'expense', hide: readHide() };
 
 // ---------- utilidades ----------
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const brl = (c, o) => C.formatBRL(c, o);
+// brl = valor exibido na tela (respeita o olho); campos de digitação usam C.formatBRL direto.
+const brl = (c, o) => (ui.hide ? 'R$ ••••' : C.formatBRL(c, o));
+const EYE = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF = '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 5.1A10.6 10.6 0 0 1 12 5c6.4 0 10 7 10 7a17.6 17.6 0 0 1-2.9 3.8M6.6 6.6C3.7 8.4 2 12 2 12s3.6 7 10 7a9.7 9.7 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/><path d="M2 2l20 20"/></svg>';
+const eyeBtn = () => `<button class="eye-btn" data-action="toggle-hide" aria-pressed="${ui.hide}" aria-label="${ui.hide ? 'Mostrar valores' : 'Ocultar valores'}">${ui.hide ? EYE_OFF : EYE}</button>`;
 const today = () => C.todayStr();
 const nowIso = () => new Date().toISOString();
 const live = (arr) => arr.filter((r) => !r.deleted_at);
@@ -43,18 +50,51 @@ const activeAccounts = () => live(S.accounts).filter((a) => !a.archived).sort((a
 const activeCards = () => live(S.cards).filter((c) => !c.archived).sort((a, b) => a.name.localeCompare(b.name));
 const cats = (type) => live(S.categories).filter((c) => c.type === type).sort((a, b) => a.name.localeCompare(b.name));
 
+// ---------- objetivos (auxiliares) ----------
+const goalProg = (g) => C.goalProgress(g, S.goal_entries, S.transactions, today());
+const activeGoals = () => live(S.goals).filter((g) => !g.archived)
+  .map((g) => ({ g, p: goalProg(g) })).sort((a, b) => a.p.done - b.p.done || a.g.name.localeCompare(b.g.name)).map((x) => x.g);
+const fullDate = (d) => d.split('-').reverse().join('/');
+function goalRow(g) {
+  const p = goalProg(g), color = g.color || '#0f766e';
+  return `<li data-action="go" data-href="#/objetivo/${g.id}">
+    <div class="ico" style="background:${esc(color)}22">${esc(g.icon || '🎯')}</div>
+    <div class="grow"><div class="spread"><span class="t">${esc(g.name)}</span><span class="small ${p.done ? 'income' : 'muted'}">${p.done ? 'Concluído' : p.pct + '%'}</span></div>
+      <div class="bar"><i style="width:${p.pct}%;background:${esc(color)}"></i></div>
+      <div class="small muted">${brl(p.saved)} de ${brl(p.target)}</div></div></li>`;
+}
+/** Categoria "Objetivos" do tipo pedido; cria na primeira vez. */
+async function goalCategory(type) {
+  const found = cats(type).find((c) => c.name === 'Objetivos');
+  if (found) return found.id;
+  const id = uuid();
+  await save('categories', [{ id, type, name: 'Objetivos', icon: '🎯', color: '#0f766e', parent_id: null }]);
+  return id;
+}
+
 // ---------- persistência ----------
+// writes/inflight evitam que um loadAll (ex.: depois da sincronização) traga uma foto antiga
+// do banco e apague da tela algo salvo enquanto ele lia.
+let writes = 0, inflight = 0;
 async function loadAll() {
-  for (const t of DB.TABLES) S[t] = await DB.getAll(t);
+  for (;;) {
+    while (inflight) await new Promise((r) => setTimeout(r, 20));
+    const before = writes, snap = {};
+    for (const t of DB.TABLES) snap[t] = await DB.getAll(t);
+    if (before === writes && !inflight) { Object.assign(S, snap); return; }
+  }
 }
 
 async function save(table, rows) {
-  const ts = nowIso();
-  rows = rows.map((r) => ({ created_at: ts, ...r, updated_at: ts, _dirty: 1 }));
-  await DB.putMany(table, rows);
-  const map = new Map(S[table].map((r) => [r.id, r]));
-  for (const r of rows) map.set(r.id, r);
-  S[table] = [...map.values()];
+  writes++; inflight++;
+  try {
+    const ts = nowIso();
+    rows = rows.map((r) => ({ created_at: ts, ...r, updated_at: ts, _dirty: 1 }));
+    await DB.putMany(table, rows);
+    const map = new Map(S[table].map((r) => [r.id, r]));
+    for (const r of rows) map.set(r.id, r);
+    S[table] = [...map.values()];
+  } finally { inflight--; }
   scheduleSync();
   render();
 }
@@ -90,7 +130,11 @@ async function runSync({ manual = false } = {}) {
     if (r?.pulled || r?.pushed) await loadAll();
     updateDot();
     if (r?.pulled) render();
-    if (manual) toast(r.offline ? 'Sem internet: os dados ficam salvos aqui' : r.skipped ? 'Nuvem não configurada' : `Sincronizado (${r.pushed} enviados, ${r.pulled} recebidos)`);
+    // tabela nova ausente no Supabase só importa se há algo dela esperando para subir
+    const blocked = r?.missing?.some((t) => S[t].some((x) => x._dirty));
+    if (manual) toast(r.offline ? 'Sem internet: os dados ficam salvos aqui' : r.skipped ? 'Nuvem não configurada'
+      : blocked ? 'Objetivos ainda não sincronizam: rode o schema.sql novo no Supabase'
+      : `Sincronizado (${r.pushed} enviados, ${r.pulled} recebidos)`);
     return r;
   } catch (e) {
     updateDot('err');
@@ -115,7 +159,7 @@ function closeSheet() {
 
 // Campo de valor: digita só números, o app desloca os centavos (como na maquininha).
 function bindAmount(input, onChange) {
-  const set = (c) => { input.value = brl(c); input.dataset.cents = c; onChange?.(c); };
+  const set = (c) => { input.value = C.formatBRL(c); input.dataset.cents = c; onChange?.(c); };
   input.addEventListener('input', () => {
     const digits = input.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 11);
     set(Number(digits || 0));
@@ -209,10 +253,11 @@ function renderHome() {
     .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5);
   const cards = activeCards();
   const br = categoryBreakdown(ym, 'expense', 5);
+  const goals = activeGoals();
 
   return `
   <div class="card">
-    <h2>Saldo em contas</h2>
+    <h2>Saldo em contas ${eyeBtn()}</h2>
     <div class="big ${total < 0 ? 'expense' : ''}">${brl(total)}</div>
     <div class="grid2" style="margin-top:12px">
       <button class="stat tap" data-action="home-list" data-k="income"><div class="small muted">Receitas em ${monthLabel(ym).split(' ')[0]}</div><div class="v income">${brl(mt.income)}</div></button>
@@ -224,6 +269,11 @@ function renderHome() {
     <ul class="list">${balances.map(({ a, bal }) => `<li data-action="edit-account" data-id="${a.id}">
       <div class="ico" style="background:var(--accent-soft)">${a.kind === 'dinheiro' ? '💵' : a.kind === 'poupanca' ? '🐷' : '🏦'}</div>
       <div class="grow t">${esc(a.name)}</div><div class="amt ${bal < 0 ? 'expense' : ''}">${brl(bal)}</div></li>`).join('') || '<li class="muted">Nenhuma conta</li>'}</ul>
+  </div>
+
+  <div class="card"><h2>Objetivos ${goals.length ? '<a class="small" href="#/objetivos" style="color:var(--accent)">Ver todos</a>' : '<button class="btn ghost sm" data-action="new-goal">+ Objetivo</button>'}</h2>
+    ${goals.length ? `<ul class="list">${goals.map(goalRow).join('')}</ul>`
+      : '<div class="empty" style="padding:8px 0">Defina uma meta de valor e acompanhe quanto já guardou.</div>'}
   </div>
 
   ${cards.length ? `<div class="card"><h2>Faturas atuais</h2><ul class="list">${cards.map((c) => {
@@ -326,6 +376,49 @@ function renderInvoice(cardId, ym) {
   <a href="#/cartoes" class="btn ghost block">‹ Voltar aos cartões</a>`;
 }
 
+function renderGoals() {
+  const goals = activeGoals();
+  const archived = live(S.goals).filter((g) => g.archived).sort((a, b) => a.name.localeCompare(b.name));
+  return `<div class="card"><h2>Seus objetivos ${eyeBtn()}</h2>
+    ${goals.length ? `<ul class="list">${goals.map(goalRow).join('')}</ul>` : '<div class="empty">Nenhum objetivo ainda.</div>'}</div>
+  ${archived.length ? `<div class="card"><h2>Arquivados</h2><ul class="list">${archived.map(goalRow).join('')}</ul></div>` : ''}
+  <button class="btn block" data-action="new-goal">+ Novo objetivo</button>`;
+}
+
+function renderGoal(id) {
+  const g = live(S.goals).find((x) => x.id === id);
+  if (!g) return '<div class="empty">Objetivo não encontrado.</div><a href="#/objetivos" class="btn ghost block">‹ Objetivos</a>';
+  const p = goalProg(g), color = g.color || '#0f766e';
+  const hist = C.goalHistory(g, S.goal_entries, S.transactions);
+  let status;
+  if (p.done) status = '<span class="income">🎉 Meta alcançada!</span>';
+  else if (p.late) status = `<span class="expense">Prazo vencido em ${fullDate(g.deadline)}</span> · faltam ${brl(p.remaining)}`;
+  else if (g.deadline) status = `Até ${fullDate(g.deadline)}: guarde <strong>${brl(p.perMonth)}</strong> por mês (${p.monthsLeft} ${p.monthsLeft === 1 ? 'mês' : 'meses'})`;
+  else status = `Faltam ${brl(p.remaining)}`;
+  const histRow = (e) => {
+    const tx = e.transaction_id ? byId('transactions', e.transaction_id) : null;
+    const dep = e.kind === 'deposit';
+    const via = tx ? `${dep ? 'Da conta' : 'Para a conta'} ${esc(accName(tx.account_id))}` : dep ? 'Dinheiro de fora' : 'Fora das contas';
+    return `<li data-action="edit-goal-entry" data-id="${e.id}">
+      <div class="ico" style="background:${esc(color)}22">${dep ? '⬆️' : '⬇️'}</div>
+      <div class="grow"><div class="t">${dep ? 'Guardado' : 'Retirado'}${e.notes ? ' · ' + esc(e.notes) : ''}</div>
+        <div class="small muted t">${fullDate(e.date)} · ${via}</div></div>
+      <div class="amt ${dep ? 'income' : 'expense'}">${dep ? '+' : '-'}${brl(Math.abs(e.value))}</div></li>`;
+  };
+  return `<div class="card">
+    <h2><span style="color:var(--text)">${esc(g.icon || '🎯')} ${esc(g.name)}</span><span class="row" style="gap:4px">${eyeBtn()}<button class="btn ghost sm" data-action="edit-goal" data-id="${g.id}">Editar</button></span></h2>
+    <div class="big">${brl(p.saved)}</div>
+    <div class="spread small muted" style="margin-top:4px"><span>de ${brl(p.target)}</span><span>${p.pct}%</span></div>
+    <div class="bar" style="height:10px"><i style="width:${p.pct}%;background:${esc(color)}"></i></div>
+    <p class="small" style="margin:8px 0 0">${status}</p>
+    <div class="grid2" style="margin-top:12px">
+      <button class="btn" data-action="goal-move" data-id="${g.id}" data-k="deposit">Guardar</button>
+      <button class="btn ghost" data-action="goal-move" data-id="${g.id}" data-k="withdraw" ${p.saved > 0 ? '' : 'disabled'}>Retirar</button></div>
+  </div>
+  <div class="card" style="padding:2px 12px"><ul class="list">${hist.map(histRow).join('') || '<li class="muted">Nenhum valor guardado ainda.</li>'}</ul></div>
+  <a href="#/objetivos" class="btn ghost block">‹ Objetivos</a>`;
+}
+
 function renderReports() {
   const type = ui.reportType;
   const br = categoryBreakdown(ui.month, type);
@@ -399,7 +492,8 @@ function renderWelcome() {
 }
 
 // ---------- roteamento ----------
-const TITLES = { inicio: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', relatorios: 'Relatórios', ajustes: 'Ajustes', fatura: 'Fatura' };
+const TITLES = { inicio: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', relatorios: 'Relatórios', ajustes: 'Ajustes', fatura: 'Fatura', objetivos: 'Objetivos', objetivo: 'Objetivo' };
+const TAB_OF = { fatura: 'cartoes', objetivos: 'inicio', objetivo: 'inicio' };
 const onboarded = () => localStorage.getItem('financas.onboarded') === '1';
 
 function render() {
@@ -409,13 +503,13 @@ function render() {
   let html;
   if (!onboarded() && name !== 'ajustes') { html = renderWelcome(); $('#title').textContent = 'Finanças'; }
   else {
-    const fn = { inicio: renderHome, lancamentos: renderTransactions, cartoes: renderCards, relatorios: renderReports, ajustes: renderSettings, fatura: renderInvoice }[name] || renderHome;
+    const fn = { inicio: renderHome, lancamentos: renderTransactions, cartoes: renderCards, relatorios: renderReports, ajustes: renderSettings, fatura: renderInvoice, objetivos: renderGoals, objetivo: renderGoal }[name] || renderHome;
     html = fn(...args);
     $('#title').textContent = TITLES[name] || 'Finanças';
   }
   const searchFocused = document.activeElement?.id === 'tx-search';
   view.innerHTML = html;
-  document.querySelectorAll('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === (name === 'fatura' ? 'cartoes' : name)));
+  document.querySelectorAll('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === (TAB_OF[name] || name)));
   if (searchFocused) { const s = $('#tx-search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
   if (name === 'ajustes') DB.getMeta('lastSync').then((v) => { const el = $('#last-sync'); if (el && v) el.textContent = new Date(v).toLocaleString('pt-BR'); });
   window.scrollTo(0, y);
@@ -581,6 +675,10 @@ function txForm(existing, preset = {}) {
         else if (!confirm('Excluir só este lançamento?')) return;
       } else if (!confirm('Excluir este lançamento?')) return;
       await softDelete('transactions', rows);
+      // lançamento que veio de um objetivo: o movimento do objetivo sai junto
+      const ids = new Set(rows.map((r) => r.id));
+      const linked = live(S.goal_entries).filter((e) => e.transaction_id && ids.has(e.transaction_id));
+      if (linked.length) await softDelete('goal_entries', linked);
       closeSheet(); toast(rows.length > 1 ? `${rows.length} lançamentos excluídos` : 'Lançamento excluído');
     });
   });
@@ -711,6 +809,109 @@ function categoryForm(cat) {
   });
 }
 
+// ---------- objetivos (formulários) ----------
+function goalForm(goal) {
+  openSheet(goal ? 'Editar objetivo' : 'Novo objetivo', `
+    <div class="field"><label>Nome</label><input id="g-name" value="${esc(goal?.name || '')}" maxlength="60" placeholder="Ex.: Viagem, Reserva de emergência"></div>
+    <div class="field"><label>Meta (valor a alcançar)</label><input id="g-target" class="amount-input" inputmode="numeric" data-cents="${goal?.target_amount || 0}"></div>
+    <div class="field"><label>Prazo (opcional)</label><input id="g-deadline" type="date" value="${goal?.deadline || ''}"></div>
+    <div class="grid2"><div class="field"><label>Ícone (emoji)</label><input id="g-icon" value="${esc(goal?.icon || '🎯')}" maxlength="4" style="text-align:center;font-size:22px"></div>
+      <div class="field"><label>Cor</label><input id="g-color" type="color" value="${goal?.color || '#0f766e'}" style="height:48px;padding:4px"></div></div>
+    ${goal ? `<label class="switch"><span>Arquivado</span><input type="checkbox" id="g-arch" ${goal.archived ? 'checked' : ''}></label>` : ''}
+    <div class="actions"><button class="btn block" id="g-save">Salvar</button>${goal ? '<button class="btn danger block" id="g-del">Excluir objetivo</button>' : ''}</div>`, (sh) => {
+    bindAmount($('#g-target', sh));
+    if (!goal) setTimeout(() => $('#g-name', sh).focus(), 250);
+    $('#g-save', sh).addEventListener('click', async () => {
+      const name = $('#g-name', sh).value.trim();
+      const target = centsOf($('#g-target', sh));
+      if (!name) return toast('Informe o nome');
+      if (target <= 0) return toast('Informe a meta');
+      const row = { ...(goal || { id: uuid() }), name, target_amount: target, deadline: $('#g-deadline', sh).value || null,
+        icon: $('#g-icon', sh).value.trim() || '🎯', color: $('#g-color', sh).value, archived: $('#g-arch', sh)?.checked || false };
+      await save('goals', [row]);
+      closeSheet(); toast('Objetivo salvo');
+      if (!goal) location.hash = '#/objetivo/' + row.id;
+    });
+    $('#g-del', sh)?.addEventListener('click', async () => {
+      if (!confirm('Excluir este objetivo e o histórico dele?\n\nOs lançamentos já feitos nas contas continuam.')) return;
+      const entries = live(S.goal_entries).filter((e) => e.goal_id === goal.id);
+      if (entries.length) await softDelete('goal_entries', entries);
+      await softDelete('goals', [goal]);
+      closeSheet(); toast('Objetivo excluído'); location.hash = '#/objetivos';
+    });
+  });
+}
+
+/** Guardar (deposit) ou retirar (withdraw). Com conta escolhida, lança despesa/receita nela. */
+function goalEntryForm(goal, kind, entry) {
+  const editing = !!entry;
+  const tx = entry?.transaction_id ? byId('transactions', entry.transaction_id) : null;
+  if (editing) kind = entry.kind;
+  const savedNow = C.goalSaved(goal, S.goal_entries, S.transactions);
+  const lastSrc = (() => { try { return localStorage.getItem('financas.lastGoalSource') || ''; } catch { return ''; } })();
+  const srcHtml = (k) => `<option value="">${k === 'deposit' ? 'De fora (não mexe nas contas)' : 'Fora das contas (só diminui o objetivo)'}</option>`
+    + activeAccounts().map((a) => `<option value="${a.id}">🏦 ${esc(a.name)} (${k === 'deposit' ? 'lança despesa' : 'lança receita'})</option>`).join('');
+  openSheet(editing ? (kind === 'deposit' ? 'Editar valor guardado' : 'Editar retirada') : goal.name, `
+    ${editing ? '' : `<div class="seg" id="m-kind"><button type="button" data-k="deposit">Guardar</button><button type="button" data-k="withdraw">Retirar</button></div>`}
+    <input class="amount-input" id="m-amount" inputmode="numeric" autocomplete="off" aria-label="Valor" data-cents="${tx?.amount || entry?.amount || 0}">
+    <p class="small muted" style="text-align:center;margin-top:-6px" id="m-hint"></p>
+    ${editing ? `<p class="small muted">${tx ? `${kind === 'deposit' ? 'Saiu da conta' : 'Entrou na conta'} ${esc(accName(tx.account_id))}. A alteração vale também para o lançamento.` : 'Movimento fora das contas.'}</p>`
+      : `<div class="field"><label id="m-src-label">De onde vem o dinheiro?</label><select id="m-src"></select></div>`}
+    <div class="field"><label>Data</label><input id="m-date" type="date" value="${entry?.date || today()}"></div>
+    <div class="field"><label>Observação</label><input id="m-notes" value="${esc(entry?.notes || '')}" maxlength="120" placeholder="Opcional"></div>
+    <div class="actions"><button class="btn block" id="m-save">Salvar</button>${editing ? '<button class="btn danger block" id="m-del">Excluir</button>' : ''}</div>`, (sh) => {
+    const amt = $('#m-amount', sh);
+    bindAmount(amt);
+    const refresh = () => {
+      sh.querySelectorAll('#m-kind button').forEach((b) => b.classList.toggle('on', b.dataset.k === kind));
+      amt.className = 'amount-input ' + (kind === 'deposit' ? 'income' : 'expense');
+      $('#m-hint', sh).textContent = `Guardado: ${C.formatBRL(savedNow)} de ${C.formatBRL(goal.target_amount)}`;
+      const src = $('#m-src', sh);
+      if (src) {
+        const keep = src.value;
+        src.innerHTML = srcHtml(kind);
+        $('#m-src-label', sh).textContent = kind === 'deposit' ? 'De onde vem o dinheiro?' : 'Para onde vai o dinheiro?';
+        const want = src.dataset.touched ? keep : lastSrc;
+        src.value = [...src.options].some((o) => o.value === want) ? want : '';
+      }
+    };
+    sh.querySelectorAll('#m-kind button').forEach((b) => b.addEventListener('click', () => { kind = b.dataset.k; refresh(); }));
+    $('#m-src', sh)?.addEventListener('change', (e) => { e.target.dataset.touched = '1'; });
+    refresh();
+    if (!editing) setTimeout(() => amt.focus(), 250);
+
+    $('#m-save', sh).addEventListener('click', async () => {
+      try {
+        const amount = centsOf(amt), date = $('#m-date', sh).value, notes = $('#m-notes', sh).value.trim() || null;
+        if (editing) {
+          if (amount <= 0) throw new Error('Informe um valor maior que zero');
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Informe a data');
+          const without = savedNow - (kind === 'deposit' ? 1 : -1) * (tx?.amount || entry.amount);
+          if (kind === 'withdraw' && amount > without) throw new Error('Valor maior que o guardado no objetivo');
+          await save('goal_entries', [{ ...entry, amount, date, notes }]);
+          if (tx) await save('transactions', [{ ...tx, amount, date, notes, paid: tx.paid || date <= today() }]);
+          closeSheet(); toast('Alteração salva'); return;
+        }
+        const account_id = $('#m-src', sh).value || null;
+        const category_id = account_id ? await goalCategory(kind === 'deposit' ? 'expense' : 'income') : null;
+        const r = C.buildGoalEntry(goal, { kind, amount, date, notes, account_id, category_id }, { newId: uuid, saved: savedNow, today: today() });
+        if (r.tx) await save('transactions', [r.tx]);
+        await save('goal_entries', [r.entry]);
+        try { localStorage.setItem('financas.lastGoalSource', account_id || ''); } catch {}
+        closeSheet();
+        const p = goalProg(goal);
+        toast(p.done && kind === 'deposit' ? '🎉 Meta alcançada!' : kind === 'deposit' ? 'Valor guardado' : 'Retirada registrada');
+      } catch (e) { toast(e.message); }
+    });
+    $('#m-del', sh)?.addEventListener('click', async () => {
+      if (!confirm(tx ? 'Excluir este movimento? O lançamento na conta também será excluído.' : 'Excluir este movimento?')) return;
+      await softDelete('goal_entries', [entry]);
+      if (tx) await softDelete('transactions', [tx]);
+      closeSheet(); toast('Movimento excluído');
+    });
+  });
+}
+
 // ---------- arquivos ----------
 async function shareOrDownload(filename, content, mime) {
   const blob = new Blob([content], { type: mime });
@@ -746,6 +947,11 @@ const actions = {
   go: (d) => { location.hash = d.href; },
   month: (d) => { ui.month = C.addMonthsYm(ui.month, Number(d.d)); render(); },
   'tx-filter': (d) => { ui.txFilter = d.k; render(); },
+  'toggle-hide': () => { ui.hide = !ui.hide; try { localStorage.setItem(HIDE_KEY, ui.hide ? '1' : '0'); } catch {} render(); },
+  'new-goal': () => goalForm(),
+  'edit-goal': (d) => { const g = byId('goals', d.id); if (g) goalForm(g); },
+  'goal-move': (d) => { const g = byId('goals', d.id); if (g) goalEntryForm(g, d.k); },
+  'edit-goal-entry': (d) => { const e = byId('goal_entries', d.id); const g = e && byId('goals', e.goal_id); if (g) goalEntryForm(g, e.kind, e); },
   'home-list': (d) => { ui.month = C.monthOf(today()); ui.txFilter = d.k; ui.search = ''; location.hash = '#/lancamentos'; },
   'report-type': (d) => { ui.reportType = d.k; render(); },
   'cat-drill': (d) => { ui.search = d.id ? catOf(d.id).name : ''; ui.txFilter = ui.reportType; location.hash = '#/lancamentos'; },
@@ -817,7 +1023,14 @@ document.addEventListener('submit', async (e) => {
   }
 });
 
-$('#btn-add').addEventListener('click', () => (onboarded() ? txForm(null, txPreset()) : toast('Toque em Começar primeiro')));
+$('#btn-add').addEventListener('click', () => {
+  if (!onboarded()) return toast('Toque em Começar primeiro');
+  const [name, id] = location.hash.replace(/^#\/?/, '').split('/');
+  const g = name === 'objetivo' && live(S.goals).find((x) => x.id === id);
+  if (g) return goalEntryForm(g, 'deposit');   // dentro de um objetivo: guardar valor nele
+  if (name === 'objetivos') return goalForm();  // na lista de objetivos: novo objetivo
+  txForm(null, txPreset());
+});
 $('#btn-settings').addEventListener('click', () => { location.hash = '#/ajustes'; });
 $('#sheet-backdrop').addEventListener('click', closeSheet);
 window.addEventListener('hashchange', () => { closeSheet(); render(); });

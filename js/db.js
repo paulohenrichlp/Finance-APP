@@ -1,7 +1,7 @@
 // Banco local no iPhone (IndexedDB). É a fonte primária: o app funciona sem internet.
-export const TABLES = ['accounts', 'categories', 'cards', 'transactions'];
+export const TABLES = ['accounts', 'categories', 'cards', 'transactions', 'goals', 'goal_entries'];
 const DB_NAME = 'financas';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // v2: objetivos (goals, goal_entries)
 
 let dbPromise;
 export function openDB() {

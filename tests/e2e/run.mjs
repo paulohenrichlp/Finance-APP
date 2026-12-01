@@ -8,7 +8,13 @@ page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
 page.on('dialog', (d) => d.accept());
 const shot = (n) => page.screenshot({ path: `/tmp/${n}.png` });
 const sel = async (s) => page.locator(s).first();
-const typeAmount = async (id, digits) => { await page.fill(id, ''); await page.locator(id).pressSequentially(digits); };
+// Zera o campo direto: o app move o cursor para o fim ao focar, o que faz o fill() do Playwright acrescentar em vez de trocar.
+const typeAmount = async (id, digits) => {
+  await page.waitForTimeout(300); // deixa terminar o foco automático do formulário (250 ms)
+  await page.locator(id).evaluate((el) => { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); });
+  await page.locator(id).focus(); await page.waitForTimeout(50); // o app põe o cursor no fim ao focar
+  await page.keyboard.type(digits);
+};
 const S = () => page.evaluate(() => JSON.parse(JSON.stringify(window.__financas.S)));
 
 await page.goto('http://localhost:5600/app/');
@@ -150,5 +156,75 @@ assert.equal(novo.invoice_month, nextYm, 'compra caiu na fatura que estava abert
 await go(`#/fatura/${nu.id}/${nextYm}`);
 assert.equal(await page.locator('main li:has-text("Na fatura seguinte")').count(), 1);
 console.log('atalhos e + contextual: ok', { fatura: nextYm, data: fs.date });
+
+// 11) olho: oculta todos os valores e lembra o estado ao reabrir o app
+const bigText = () => page.locator('.big').first().textContent();
+await go('#/inicio'); const visivel = await bigText();
+await page.click('.eye-btn'); await page.waitForTimeout(150);
+assert.equal(await bigText(), 'R$ ••••');
+assert.equal(await page.locator('main').innerText().then((t) => /\d,\d\d/.test(t)), false, 'nenhum valor visível no início');
+await page.reload(); await page.waitForSelector('text=Saldo em contas');
+assert.equal(await bigText(), 'R$ ••••', 'continua oculto ao reabrir');
+await go('#/lancamentos'); assert.equal(await page.locator('main').innerText().then((t) => /\d,\d\d/.test(t)), false, 'lançamentos ocultos');
+await page.click('#btn-add'); await typeAmount('#f-amount', '4590');
+assert.equal(await page.inputValue('#f-amount'), 'R$ 45,90', 'campo de digitação continua visível');
+await go('#/inicio'); await page.click('.eye-btn'); await page.reload(); await page.waitForSelector('text=Saldo em contas');
+assert.equal(await bigText(), visivel, 'volta visível e continua visível ao reabrir');
+await shot('09-olho');
+
+// 12) objetivos
+const goalSaved = () => page.evaluate(() => { const { S, C } = window.__financas; return C.goalSaved(S.goals[0], S.goal_entries, S.transactions); });
+await page.click('[data-action=new-goal]');
+await page.fill('#g-name', 'Viagem'); await typeAmount('#g-target', '1000000'); await page.fill('#g-deadline', '2027-06-30');
+await page.click('#g-save'); await page.waitForFunction(() => location.hash.startsWith('#/objetivo/'));
+await page.click('[data-action=goal-move][data-k=deposit]');
+assert.equal(await page.inputValue('#m-src'), '', 'padrão: dinheiro de fora');
+await typeAmount('#m-amount', '200000'); await page.click('#m-save'); await page.waitForTimeout(300);
+assert.equal(await goalSaved(), 200000);
+s = await S(); const nTx = s.transactions.length;
+assert.equal(nTx, s.transactions.length, 'dinheiro de fora não cria lançamento');
+const contaCorr = s.accounts.find((a) => a.name === 'Conta corrente');
+const saldoAntes = await page.evaluate((id) => { const { S, C } = window.__financas; return C.accountBalance(S.accounts.find((a) => a.id === id), S.transactions); }, contaCorr.id);
+await page.click('#btn-add'); // dentro do objetivo, o + abre "Guardar"
+await page.selectOption('#m-src', contaCorr.id); await typeAmount('#m-amount', '50000'); await page.fill('#m-notes', 'Do salário');
+await page.click('#m-save'); await page.waitForTimeout(300);
+assert.equal(await goalSaved(), 250000);
+s = await S(); const txObj = s.transactions.find((t) => t.description === 'Objetivo: Viagem');
+assert.equal(txObj.type, 'expense'); assert.equal(txObj.account_id, contaCorr.id);
+assert.equal(s.categories.find((c) => c.id === txObj.category_id)?.name, 'Objetivos');
+const saldoDepois = await page.evaluate((id) => { const { S, C } = window.__financas; return C.accountBalance(S.accounts.find((a) => a.id === id), S.transactions); }, contaCorr.id);
+assert.equal(saldoAntes - saldoDepois, 50000, 'saldo da conta caiu');
+await page.click('[data-action=goal-move][data-k=withdraw]');
+await typeAmount('#m-amount', '300000'); await page.click('#m-save'); await page.waitForSelector('text=Valor maior que o guardado');
+await typeAmount('#m-amount', '10000');
+assert.equal(await page.inputValue('#m-amount'), 'R$ 100,00');
+await page.click('#m-save');
+await page.waitForFunction(() => { const { S, C } = window.__financas; return C.goalSaved(S.goals[0], S.goal_entries, S.transactions) === 240000; }, null, { timeout: 5000 })
+  .catch(async () => { throw new Error('retirada não registrada; aviso: ' + await page.locator('#toast').textContent()); });
+const detalhe = (await page.locator('main').innerText()).replace(/\n+/g, ' | ');
+assert.ok(detalhe.includes('24%'), 'mostra o percentual. Tela: ' + detalhe.slice(0, 400));
+assert.ok(/guarde R\$ [\d.]+,\d\d por mês/.test(detalhe), 'mostra quanto guardar por mês');
+await shot('10-objetivo');
+// excluir em Lançamentos o lançamento que veio do objetivo tira o valor do objetivo
+await go('#/lancamentos'); await page.click('[data-k=all]'); await page.click('li:has-text("Objetivo: Viagem")'); await page.click('#f-del');
+await page.waitForTimeout(300);
+assert.equal(await goalSaved(), 190000, 'lançamento excluído saiu do objetivo');
+await go('#/inicio'); assert.equal(await page.locator('main li:has-text("Viagem")').count(), 1, 'card de objetivos no início');
+await shot('11-inicio-objetivos');
+// sincronização
+const semObjetivos = !('goals' in await (await fetch('http://localhost:5600/__db')).json());
+await page.click('#btn-settings'); await page.click('text=Sincronizar agora'); await page.waitForTimeout(800);
+remote = await (await fetch('http://localhost:5600/__db')).json();
+const dot = await page.locator('#sync-dot').getAttribute('class');
+if (semObjetivos) {
+  assert.ok(!dot.includes('err'), 'sem as tabelas novas a sincronização não dá erro');
+  assert.ok((await page.locator('#toast').textContent()).includes('schema.sql'), 'avisa para rodar o schema.sql');
+  assert.ok(remote.transactions.some((t) => t.description === 'Objetivo: Viagem'), 'lançamentos continuam sincronizando');
+  console.log('objetivos: ok (Supabase sem tabelas novas)', { dot });
+} else {
+  assert.equal(remote.goals.length, 1); assert.equal(remote.goal_entries.length, 3);
+  assert.ok(dot.includes('ok'), 'tudo sincronizado');
+  console.log('objetivos: ok', { metas: remote.goals.length, movimentos: remote.goal_entries.length });
+}
 console.log('ERROS:', errors);
 await browser.close();

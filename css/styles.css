@@ -54,6 +54,9 @@ main { padding: 12px 14px; max-width: 640px; margin: 0 auto; outline: none; }
 button.stat.tap { display: block; position: relative; border: 0; font: inherit; color: inherit; text-align: left; width: 100%; padding-right: 22px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 button.stat.tap::after { content: '›'; position: absolute; right: 10px; top: 50%; transform: translateY(-50%); font-size: 20px; color: var(--muted, #9aa0a6); }
 button.stat.tap:active { opacity: .6; }
+.eye-btn { border: 0; background: transparent; color: var(--muted); padding: 4px 6px; margin: -4px -6px -4px 0; line-height: 0; cursor: pointer; border-radius: 8px; -webkit-tap-highlight-color: transparent; }
+.eye-btn:active { background: var(--bg); }
+.btn:disabled { opacity: .45; pointer-events: none; }
 
 .month-nav { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 2px 0 12px; }
 .month-nav button { border: 0; background: var(--card); border: 1px solid var(--line); width: 36px; height: 36px; border-radius: 50%; cursor: pointer; font-size: 18px; }

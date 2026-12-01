@@ -70,7 +70,41 @@ create table if not exists public.transactions (
   synced_at timestamptz not null default clock_timestamp()
 );
 
+-- Objetivos (v1.0.3)
+create table if not exists public.goals (
+  id uuid primary key,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  name text not null,
+  target_amount bigint not null check (target_amount > 0),   -- centavos
+  deadline date,
+  icon text,
+  color text,
+  archived boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz,
+  synced_at timestamptz not null default clock_timestamp()
+);
+
+-- Movimentos do objetivo. transaction_id preenchido = passou por uma conta (despesa no aporte, receita na retirada).
+create table if not exists public.goal_entries (
+  id uuid primary key,
+  user_id uuid not null default auth.uid() references auth.users(id) on delete cascade,
+  goal_id uuid not null references public.goals(id),
+  kind text not null check (kind in ('deposit','withdraw')),
+  amount bigint not null check (amount > 0),                 -- centavos, sempre positivo
+  date date not null,
+  notes text,
+  transaction_id uuid references public.transactions(id),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  deleted_at timestamptz,
+  synced_at timestamptz not null default clock_timestamp()
+);
+
 create index if not exists accounts_sync_idx on public.accounts (user_id, synced_at);
+create index if not exists goals_sync_idx on public.goals (user_id, synced_at);
+create index if not exists goal_entries_sync_idx on public.goal_entries (user_id, synced_at);
 create index if not exists categories_sync_idx on public.categories (user_id, synced_at);
 create index if not exists cards_sync_idx on public.cards (user_id, synced_at);
 create index if not exists transactions_sync_idx on public.transactions (user_id, synced_at);
@@ -95,7 +129,7 @@ end $$;
 do $$
 declare t text;
 begin
-  foreach t in array array['accounts','categories','cards','transactions'] loop
+  foreach t in array array['accounts','categories','cards','transactions','goals','goal_entries'] loop
     execute format('drop trigger if exists %I_sync on public.%I', t, t);
     execute format('create trigger %I_sync before insert or update on public.%I for each row execute function public.sync_stamp()', t, t);
   end loop;
@@ -105,7 +139,7 @@ end $$;
 do $$
 declare t text;
 begin
-  foreach t in array array['accounts','categories','cards','transactions'] loop
+  foreach t in array array['accounts','categories','cards','transactions','goals','goal_entries'] loop
     execute format('alter table public.%I enable row level security', t);
     execute format('drop policy if exists "dono" on public.%I', t);
     execute format('create policy "dono" on public.%I for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid())', t);

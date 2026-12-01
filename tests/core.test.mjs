@@ -58,6 +58,53 @@ test('fatura: fechamento no dia 31 em fevereiro usa o último dia do mês', () =
   assert.equal(C.invoiceMonthFor(c, '2027-02-28'), '2027-03');
 });
 
+test('objetivo: aporte de fora não cria lançamento; aporte de conta vira despesa e conta no mês', () => {
+  const g = { id: 'g1', name: 'Viagem', target_amount: 1000000 };
+  const fora = C.buildGoalEntry(g, { kind: 'deposit', amount: 200000, date: '2026-12-01' }, { newId, today: '2026-12-01' });
+  assert.equal(fora.tx, null);
+  assert.equal(fora.entry.transaction_id, null);
+  const conta = C.buildGoalEntry(g, { kind: 'deposit', amount: 50000, date: '2026-12-01', account_id: 'a1', category_id: 'k1' }, { newId, today: '2026-12-01' });
+  assert.equal(conta.tx.type, 'expense');
+  assert.equal(conta.tx.account_id, 'a1');
+  assert.equal(conta.tx.paid, true);
+  assert.equal(conta.entry.transaction_id, conta.tx.id);
+  assert.equal(C.monthTotals([conta.tx], '2026-12').expense, 50000);
+  const acc = { id: 'a1', initial_balance: 100000 };
+  assert.equal(C.accountBalance(acc, [conta.tx]), 50000);
+  const p = C.goalProgress(g, [fora.entry, conta.entry], [conta.tx], '2026-12-01');
+  assert.deepEqual([p.saved, p.remaining, p.pct, p.done], [250000, 750000, 25, false]);
+});
+
+test('objetivo: retirada diminui, não passa do guardado e pode voltar como receita', () => {
+  const g = { id: 'g2', name: 'Reserva', target_amount: 100000 };
+  const dep = C.buildGoalEntry(g, { kind: 'deposit', amount: 30000, date: '2026-12-01' }, { newId });
+  assert.throws(() => C.buildGoalEntry(g, { kind: 'withdraw', amount: 30001, date: '2026-12-02' }, { newId, saved: 30000 }), /maior que o guardado/);
+  const ret = C.buildGoalEntry(g, { kind: 'withdraw', amount: 10000, date: '2026-12-02', account_id: 'a1' }, { newId, saved: 30000 });
+  assert.equal(ret.tx.type, 'income');
+  assert.equal(C.goalSaved(g, [dep.entry, ret.entry], [ret.tx]), 20000);
+  assert.throws(() => C.buildGoalEntry(g, { kind: 'deposit', amount: 0, date: '2026-12-01' }, { newId }), /maior que zero/);
+});
+
+test('objetivo: excluir ou editar o lançamento ligado reflete no objetivo', () => {
+  const g = { id: 'g3', name: 'Carro', target_amount: 100000 };
+  const { entry, tx } = C.buildGoalEntry(g, { kind: 'deposit', amount: 40000, date: '2026-12-01', account_id: 'a1' }, { newId });
+  assert.equal(C.goalSaved(g, [entry], [{ ...tx, amount: 45000 }]), 45000);
+  assert.equal(C.goalSaved(g, [entry], [{ ...tx, deleted_at: '2026-12-02T00:00:00Z' }]), 0);
+  assert.equal(C.goalHistory(g, [entry], [{ ...tx, deleted_at: 'x' }]).length, 0);
+  assert.equal(C.goalSaved(g, [{ ...entry, deleted_at: 'x' }], [tx]), 0);
+});
+
+test('objetivo: prazo calcula quanto guardar por mês; meta batida fica concluída', () => {
+  const g = { id: 'g4', name: 'Notebook', target_amount: 120000, deadline: '2027-05-20' };
+  const e = { id: 'e1', goal_id: 'g4', kind: 'deposit', amount: 20000, date: '2026-12-01' };
+  const p = C.goalProgress(g, [e], [], '2026-12-10'); // dez a mai = 6 meses, faltam 1.000,00
+  assert.deepEqual([p.monthsLeft, p.perMonth, p.late], [6, 16667, false]);
+  const atrasado = C.goalProgress(g, [e], [], '2027-06-01');
+  assert.deepEqual([atrasado.late, atrasado.perMonth], [true, 100000]);
+  const cheio = C.goalProgress(g, [{ ...e, amount: 130000 }], [], '2026-12-10');
+  assert.deepEqual([cheio.done, cheio.pct, cheio.remaining, cheio.perMonth], [true, 100, 0, null]);
+});
+
 test('data sugerida para lançar numa fatura sempre cai nessa fatura', () => {
   // card fecha dia 5: fatura 2026-12 recebe compras de 05/11 a 04/12
   assert.equal(C.invoiceDateFor(card, '2026-12', '2026-12-01'), '2026-12-01'); // fatura atual → hoje

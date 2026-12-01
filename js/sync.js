@@ -11,7 +11,14 @@ export const COLUMNS = {
   transactions: ['id', 'type', 'amount', 'date', 'description', 'notes', 'account_id', 'to_account_id', 'card_id',
     'invoice_month', 'category_id', 'paid', 'installment_group', 'installment_no', 'installment_total',
     'recurrence_group', 'created_at', 'updated_at', 'deleted_at'],
+  goals: ['id', 'name', 'target_amount', 'deadline', 'icon', 'color', 'archived', 'created_at', 'updated_at', 'deleted_at'],
+  goal_entries: ['id', 'goal_id', 'kind', 'amount', 'date', 'notes', 'transaction_id', 'created_at', 'updated_at', 'deleted_at'],
 };
+
+// Tabelas novas: se ainda não existirem no Supabase (schema.sql não foi rodado de novo),
+// são puladas sem travar a sincronização das outras.
+const OPTIONAL = new Set(['goals', 'goal_entries']);
+const isMissingTable = (e) => e.status === 404 || /schema cache|does not exist/i.test(e.message || '');
 
 const CFG_KEY = 'financas.supabase';
 const SESSION_KEY = 'financas.session';
@@ -76,7 +83,7 @@ async function rest(path, { method = 'GET', body, prefer } = {}) {
   const res = await fetch(`${cfg.url}/rest/v1/${path}`, { method, headers, body: body && JSON.stringify(body) });
   if (!res.ok) {
     const d = await res.json().catch(() => ({}));
-    throw new Error(d.message || `Erro ${res.status} em ${path}`);
+    throw Object.assign(new Error(d.message || `Erro ${res.status} em ${path}`), { status: res.status });
   }
   return res.status === 204 ? null : res.json().catch(() => null);
 }
@@ -88,7 +95,7 @@ function clean(table, row) {
 }
 
 // Ordem importa por causa das chaves estrangeiras.
-const ORDER = ['accounts', 'categories', 'cards', 'transactions'];
+const ORDER = ['accounts', 'categories', 'cards', 'transactions', 'goals', 'goal_entries'];
 
 let running = null;
 /** Sincroniza. Retorna { pushed, pulled } ou lança erro. onPulled(table, rows) recebe o que chegou do servidor. */
@@ -102,9 +109,16 @@ async function doSync(onPulled) {
   if (!getConfig() || !getSession()) return { skipped: true };
   if (!navigator.onLine) return { offline: true };
   let pushed = 0, pulled = 0;
+  const missing = new Set();
+  const guard = async (table, fn) => {
+    try { await fn(); } catch (e) {
+      if (OPTIONAL.has(table) && isMissingTable(e)) { missing.add(table); return; }
+      throw e;
+    }
+  };
 
   // 1) Envia alterações locais
-  for (const table of ORDER) {
+  for (const table of ORDER) await guard(table, async () => {
     const dirty = (await getAll(table)).filter((r) => r._dirty);
     for (let i = 0; i < dirty.length; i += 200) {
       const chunk = dirty.slice(i, i + 200);
@@ -118,10 +132,11 @@ async function doSync(onPulled) {
       await putMany(table, toClear);
       pushed += chunk.length;
     }
-  }
+  });
 
   // 2) Baixa alterações do servidor
-  for (const table of ORDER) {
+  for (const table of ORDER) await guard(table, async () => {
+    if (missing.has(table)) return;
     let since = (await getMeta(`pulled.${table}`)) || '1970-01-01T00:00:00Z';
     for (;;) {
       const rows = await rest(`${table}?select=*,synced_at&synced_at=gt.${encodeURIComponent(since)}&order=synced_at.asc&limit=1000`);
@@ -143,9 +158,9 @@ async function doSync(onPulled) {
       await setMeta(`pulled.${table}`, since);
       if (rows.length < 1000) break;
     }
-  }
+  });
   await setMeta('lastSync', new Date().toISOString());
-  return { pushed, pulled };
+  return { pushed, pulled, missing: [...missing] };
 }
 
 /** Marca tudo como pendente de envio (usado ao conectar pela 1ª vez com dados já criados offline). */

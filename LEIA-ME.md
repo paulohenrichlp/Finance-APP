@@ -2,7 +2,7 @@
 
 App web instalável (PWA) para iPhone. Funciona sem internet, guarda tudo no aparelho e sincroniza com o seu Supabase.
 
-O que já faz: lançamentos (despesa, receita, transferência), categorias, contas, cartões com fatura (fechamento, vencimento, parcelamento, pagamento), contas pendentes, relatórios por categoria e por mês, exportação CSV e backup em JSON.
+O que já faz: lançamentos (despesa, receita, transferência), categorias, contas, cartões com fatura (fechamento, vencimento, parcelamento, pagamento), contas pendentes, objetivos (metas de valor), botão de olho para ocultar valores, relatórios por categoria e por mês, exportação CSV e backup em JSON.
 
 São três passos, todos feitos uma vez só: **(1) criar o banco no Supabase, (2) publicar o app num endereço HTTPS, (3) instalar no iPhone.**
 
@@ -54,18 +54,22 @@ O ponto ao lado da engrenagem mostra a sincronização: verde = em dia, amarelo 
 - **Despesa no cartão** não mexe no saldo da conta. O saldo cai quando você registra o **pagamento da fatura**, que não é contado de novo como despesa nos relatórios.
 - **Transferência** move dinheiro entre contas e não conta como receita nem despesa.
 - **Pendentes**: lançamentos com data futura (ou desmarcados em "Já foi pago") não entram no saldo até você tocar em **Paguei**.
+- **Objetivos**: cada objetivo tem uma meta de valor e, se quiser, um prazo (o app mostra quanto guardar por mês). Ao **Guardar**, escolha de onde vem o dinheiro: **de fora** só soma no objetivo; **de uma conta** também lança uma despesa nela (categoria "Objetivos"), que entra nos relatórios. **Retirar** funciona igual: para fora das contas, ou de volta para uma conta como receita. Excluir esse lançamento na aba Lançamentos tira o valor do objetivo.
+- **Olho** (ao lado de "Saldo em contas"): esconde todos os valores do app. O app reabre do jeito que você deixou.
 - **Exclusão** é sempre lógica (fica marcada e é sincronizada).
 - **Sincronização**: o iPhone é a fonte primária. Quando o mesmo registro é alterado em dois lugares, vale a alteração mais recente.
 
 ## Atualizar o app
 
-Depois de mudar arquivos, aumente a versão em `sw.js` (`const CACHE = 'financas-v1.0.1'`) e publique de novo. No iPhone, feche e abra o app (às vezes duas vezes) para ele pegar a versão nova.
+Depois de mudar arquivos, aumente a versão em `js/app.js` (`const VERSION`) e em `sw.js` (`const CACHE = 'financas-v…'`) e publique de novo. No iPhone, feche e abra o app (às vezes duas vezes) para ele pegar a versão nova.
+
+Quando uma versão mudar o banco (como a 1.0.3, que criou os Objetivos), rode de novo o `supabase/schema.sql` inteiro no **SQL Editor** do Supabase. Ele não apaga dados. Até fazer isso, o app funciona normalmente, mas o que for novo fica só no aparelho, e o ponto de sincronização fica amarelo.
 
 ## Testes (para desenvolvimento)
 
 ```bash
-node --test tests/core.test.mjs                 # regras de negócio (16 testes)
-node tests/e2e/mock.mjs . &                      # Supabase simulado + app em http://localhost:5600/app/
+node --test tests/core.test.mjs                 # regras de negócio (21 testes)
+node tests/e2e/mock.mjs . &                      # Supabase simulado + app em http://localhost:5600/app/ (--sem-objetivos: sem as tabelas novas)
 node tests/e2e/run.mjs                           # fluxo completo no navegador (precisa do Playwright)
 ```
 
