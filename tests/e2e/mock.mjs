@@ -12,7 +12,7 @@ http.createServer(async (req, res) => {
   const body = await new Promise((r) => { let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => r(b)); });
   const json = (code, o) => { res.writeHead(code, { ...cors, 'Content-Type': 'application/json' }); res.end(o === undefined ? '' : JSON.stringify(o)); };
   if (u.pathname.startsWith('/app')) {
-    let p = path.join(ROOT, u.pathname.slice(4) || '/'); if (p.endsWith('/')) p += 'index.html';
+    let p = path.join(ROOT, u.pathname.slice(4) || '/'); if (fs.existsSync(p) && fs.statSync(p).isDirectory()) p = path.join(p, 'index.html');
     if (!fs.existsSync(p)) { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'Content-Type': mime[path.extname(p)] || 'application/octet-stream' }); return res.end(fs.readFileSync(p));
   }

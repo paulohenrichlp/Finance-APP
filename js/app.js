@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.0';
+const VERSION = '1.0.1';
 const S = { accounts: [], categories: [], cards: [], transactions: [] };
 const ui = { month: C.monthOf(C.todayStr()), txFilter: 'all', search: '', reportType: 'expense' };
 
