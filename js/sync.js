@@ -1,0 +1,157 @@
+// Login e sincronização com o Supabase, usando só fetch (sem bibliotecas externas).
+// Estratégia: o app grava no IndexedDB e marca o registro como _dirty. Ao sincronizar:
+//  1) envia os registros alterados (upsert); o servidor só aceita se updated_at for mais novo;
+//  2) baixa o que mudou no servidor desde a última vez (coluna synced_at, carimbada pelo servidor).
+import { TABLES, getAll, putMany, getMeta, setMeta } from './db.js';
+
+export const COLUMNS = {
+  accounts: ['id', 'name', 'kind', 'initial_balance', 'archived', 'created_at', 'updated_at', 'deleted_at'],
+  categories: ['id', 'name', 'type', 'icon', 'color', 'parent_id', 'created_at', 'updated_at', 'deleted_at'],
+  cards: ['id', 'name', 'credit_limit', 'closing_day', 'due_day', 'account_id', 'color', 'archived', 'created_at', 'updated_at', 'deleted_at'],
+  transactions: ['id', 'type', 'amount', 'date', 'description', 'notes', 'account_id', 'to_account_id', 'card_id',
+    'invoice_month', 'category_id', 'paid', 'installment_group', 'installment_no', 'installment_total',
+    'recurrence_group', 'created_at', 'updated_at', 'deleted_at'],
+};
+
+const CFG_KEY = 'financas.supabase';
+const SESSION_KEY = 'financas.session';
+
+export function getConfig() {
+  try { return JSON.parse(localStorage.getItem(CFG_KEY)) || null; } catch { return null; }
+}
+export function setConfig(cfg) {
+  if (cfg) localStorage.setItem(CFG_KEY, JSON.stringify({ url: cfg.url.replace(/\/+$/, ''), key: cfg.key.trim() }));
+  else localStorage.removeItem(CFG_KEY);
+}
+export function getSession() {
+  try { return JSON.parse(localStorage.getItem(SESSION_KEY)) || null; } catch { return null; }
+}
+function setSession(s) {
+  if (s) localStorage.setItem(SESSION_KEY, JSON.stringify(s)); else localStorage.removeItem(SESSION_KEY);
+}
+
+async function authRequest(path, body) {
+  const cfg = getConfig();
+  if (!cfg) throw new Error('Configure o Supabase primeiro');
+  const res = await fetch(`${cfg.url}/auth/v1/${path}`, {
+    method: 'POST',
+    headers: { apikey: cfg.key, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error_description || data.msg || data.message || `Erro ${res.status}`);
+  return data;
+}
+
+function saveTokenResponse(d) {
+  setSession({
+    access_token: d.access_token, refresh_token: d.refresh_token,
+    expires_at: Date.now() + (d.expires_in || 3600) * 1000, user_id: d.user?.id, email: d.user?.email,
+  });
+}
+
+export async function signIn(email, password) {
+  saveTokenResponse(await authRequest('token?grant_type=password', { email, password }));
+}
+
+export function signOut() { setSession(null); }
+
+async function accessToken() {
+  const s = getSession();
+  if (!s) throw new Error('Não conectado');
+  if (Date.now() < s.expires_at - 60_000) return s.access_token;
+  try {
+    saveTokenResponse(await authRequest('token?grant_type=refresh_token', { refresh_token: s.refresh_token }));
+  } catch (e) {
+    if (navigator.onLine) setSession(null); // refresh inválido: pede login de novo
+    throw e;
+  }
+  return getSession().access_token;
+}
+
+async function rest(path, { method = 'GET', body, prefer } = {}) {
+  const cfg = getConfig();
+  const headers = { apikey: cfg.key, Authorization: `Bearer ${await accessToken()}`, 'Content-Type': 'application/json' };
+  if (prefer) headers.Prefer = prefer;
+  const res = await fetch(`${cfg.url}/rest/v1/${path}`, { method, headers, body: body && JSON.stringify(body) });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    throw new Error(d.message || `Erro ${res.status} em ${path}`);
+  }
+  return res.status === 204 ? null : res.json().catch(() => null);
+}
+
+function clean(table, row) {
+  const out = {};
+  for (const c of COLUMNS[table]) out[c] = row[c] ?? null;
+  return out;
+}
+
+// Ordem importa por causa das chaves estrangeiras.
+const ORDER = ['accounts', 'categories', 'cards', 'transactions'];
+
+let running = null;
+/** Sincroniza. Retorna { pushed, pulled } ou lança erro. onPulled(table, rows) recebe o que chegou do servidor. */
+export function sync(onPulled) {
+  if (running) return running;
+  running = doSync(onPulled).finally(() => { running = null; });
+  return running;
+}
+
+async function doSync(onPulled) {
+  if (!getConfig() || !getSession()) return { skipped: true };
+  if (!navigator.onLine) return { offline: true };
+  let pushed = 0, pulled = 0;
+
+  // 1) Envia alterações locais
+  for (const table of ORDER) {
+    const dirty = (await getAll(table)).filter((r) => r._dirty);
+    for (let i = 0; i < dirty.length; i += 200) {
+      const chunk = dirty.slice(i, i + 200);
+      await rest(`${table}?on_conflict=id`, {
+        method: 'POST', body: chunk.map((r) => clean(table, r)),
+        prefer: 'resolution=merge-duplicates,return=minimal',
+      });
+      // Só limpa a marca se o registro não mudou de novo enquanto enviávamos
+      const now = new Map((await getAll(table)).map((r) => [r.id, r]));
+      const toClear = chunk.filter((r) => now.get(r.id)?.updated_at === r.updated_at).map((r) => ({ ...now.get(r.id), _dirty: 0 }));
+      await putMany(table, toClear);
+      pushed += chunk.length;
+    }
+  }
+
+  // 2) Baixa alterações do servidor
+  for (const table of ORDER) {
+    let since = (await getMeta(`pulled.${table}`)) || '1970-01-01T00:00:00Z';
+    for (;;) {
+      const rows = await rest(`${table}?select=*,synced_at&synced_at=gt.${encodeURIComponent(since)}&order=synced_at.asc&limit=1000`);
+      if (!rows?.length) break;
+      const local = new Map((await getAll(table)).map((r) => [r.id, r]));
+      const accept = [];
+      for (const r of rows) {
+        const l = local.get(r.id);
+        // Vale a alteração mais recente
+        if (!l || !l._dirty || (r.updated_at || '') >= (l.updated_at || '')) {
+          const { user_id, synced_at, ...rest } = r;
+          accept.push({ ...rest, _dirty: 0 });
+        }
+      }
+      await putMany(table, accept);
+      if (accept.length) onPulled?.(table, accept);
+      pulled += accept.length;
+      since = rows[rows.length - 1].synced_at;
+      await setMeta(`pulled.${table}`, since);
+      if (rows.length < 1000) break;
+    }
+  }
+  await setMeta('lastSync', new Date().toISOString());
+  return { pushed, pulled };
+}
+
+/** Marca tudo como pendente de envio (usado ao conectar pela 1ª vez com dados já criados offline). */
+export async function markAllDirty() {
+  for (const t of TABLES) {
+    const rows = await getAll(t);
+    await putMany(t, rows.map((r) => ({ ...r, _dirty: 1 })));
+  }
+}

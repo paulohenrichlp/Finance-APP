@@ -1,0 +1,264 @@
+// Regras de negócio puras (sem DOM, sem banco). Testadas em tests/core.test.mjs.
+// Valores em dinheiro são SEMPRE inteiros em centavos.
+
+// ---------- Dinheiro ----------
+
+/** Converte texto digitado ("1.234,56", "12,5", "R$ 10") em centavos inteiros. */
+export function parseBRL(text) {
+  if (typeof text === 'number') {
+    if (!Number.isInteger(text)) throw new Error('Use centavos inteiros');
+    return text;
+  }
+  let s = String(text ?? '').replace(/R\$|\s/g, '');
+  if (!s) return 0;
+  const neg = s.startsWith('-');
+  s = s.replace(/^-/, '');
+  if (!/^[\d.,]+$/.test(s)) throw new Error('Valor inválido: ' + text);
+  let reais = s, cents = '0';
+  const lastComma = s.lastIndexOf(',');
+  if (lastComma >= 0) {
+    reais = s.slice(0, lastComma);
+    cents = s.slice(lastComma + 1);
+    if (cents.length > 2) throw new Error('Valor inválido: ' + text);
+  }
+  reais = reais.replace(/\./g, '');
+  if (cents.length === 1) cents += '0';
+  const v = Number(reais || '0') * 100 + Number(cents || '0');
+  if (!Number.isSafeInteger(v)) throw new Error('Valor inválido: ' + text);
+  return neg ? -v : v;
+}
+
+/** Formata centavos como "R$ 1.234,56". */
+export function formatBRL(cents, { sign = false } = {}) {
+  if (!Number.isInteger(cents)) throw new Error('Use centavos inteiros');
+  const neg = cents < 0;
+  const abs = Math.abs(cents);
+  const reais = Math.floor(abs / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  const c = String(abs % 100).padStart(2, '0');
+  const prefix = neg ? '-' : sign && cents > 0 ? '+' : '';
+  return `${prefix}R$ ${reais},${c}`;
+}
+
+/** Divide um total em n partes inteiras; a sobra de centavos vai para a 1ª parcela. */
+export function splitCents(total, n) {
+  if (!Number.isInteger(total) || !Number.isInteger(n) || n < 1) throw new Error('Parcelamento inválido');
+  const base = Math.floor(total / n);
+  const rest = total - base * n;
+  return Array.from({ length: n }, (_, i) => (i === 0 ? base + rest : base));
+}
+
+// ---------- Datas (strings YYYY-MM-DD, sem fuso) ----------
+
+const pad = (n) => String(n).padStart(2, '0');
+export const daysInMonth = (y, m) => new Date(Date.UTC(y, m, 0)).getUTCDate(); // m = 1..12
+export function ymd(y, m, d) { return `${y}-${pad(m)}-${pad(d)}`; }
+export function parseYmd(s) { const [y, m, d] = s.split('-').map(Number); return { y, m, d }; }
+export function todayStr(now = new Date()) { return ymd(now.getFullYear(), now.getMonth() + 1, now.getDate()); }
+export function monthOf(dateStr) { return dateStr.slice(0, 7); }
+
+/** Soma meses a 'YYYY-MM'. */
+export function addMonthsYm(ym, n) {
+  const [y, m] = ym.split('-').map(Number);
+  const t = y * 12 + (m - 1) + n;
+  return `${Math.floor(t / 12)}-${pad((t % 12) + 1)}`;
+}
+
+/** Soma meses a uma data mantendo o dia (limitado ao fim do mês). Usa o dia original para não "encolher". */
+export function addMonthsDate(dateStr, n) {
+  const { y, m, d } = parseYmd(dateStr);
+  const [ny, nm] = addMonthsYm(`${y}-${pad(m)}`, n).split('-').map(Number);
+  return ymd(ny, nm, Math.min(d, daysInMonth(ny, nm)));
+}
+
+// ---------- Cartões e faturas ----------
+// A fatura é identificada pelo mês de FECHAMENTO ('YYYY-MM').
+
+/** Data de fechamento da fatura do mês ym. */
+export function closingDate(card, ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return ymd(y, m, Math.min(card.closing_day, daysInMonth(y, m)));
+}
+
+/** Data de vencimento: se o dia de vencimento for depois do fechamento, vence no mesmo mês; senão, no mês seguinte. */
+export function dueDate(card, ym) {
+  const dueYm = card.due_day > card.closing_day ? ym : addMonthsYm(ym, 1);
+  const [y, m] = dueYm.split('-').map(Number);
+  return ymd(y, m, Math.min(card.due_day, daysInMonth(y, m)));
+}
+
+/**
+ * Fatura em que cai uma compra feita em purchaseDate.
+ * Compras ANTES do dia de fechamento entram na fatura do mês; a partir do dia de
+ * fechamento (inclusive) vão para a fatura seguinte — é o "melhor dia de compra".
+ */
+export function invoiceMonthFor(card, purchaseDate) {
+  const ym = monthOf(purchaseDate);
+  return purchaseDate < closingDate(card, ym) ? ym : addMonthsYm(ym, 1);
+}
+
+/**
+ * Gera os lançamentos de uma compra/lançamento, com parcelas (cartão) ou repetição mensal.
+ * base: { type, amount, date, description, category_id, account_id, card_id, ... }
+ * opts: { installments = 1, repeatMonths = 1, card, newId, today }
+ */
+export function buildTransactions(base, { installments = 1, repeatMonths = 1, card = null, newId, today }) {
+  if (!Number.isInteger(base.amount) || base.amount <= 0) throw new Error('Informe um valor maior que zero');
+  const t = today ?? todayStr();
+  const out = [];
+  if (installments > 1) {
+    if (!card) throw new Error('Parcelamento só no cartão');
+    const parts = splitCents(base.amount, installments);
+    const group = newId();
+    const firstInvoice = invoiceMonthFor(card, base.date);
+    parts.forEach((amount, i) => {
+      out.push({
+        ...base, id: newId(), amount,
+        date: addMonthsDate(base.date, i),
+        invoice_month: addMonthsYm(firstInvoice, i),
+        installment_group: group, installment_no: i + 1, installment_total: installments,
+        paid: true,
+      });
+    });
+    return out;
+  }
+  const n = Math.max(1, repeatMonths);
+  const group = n > 1 ? newId() : null;
+  for (let i = 0; i < n; i++) {
+    const date = addMonthsDate(base.date, i);
+    const tx = { ...base, id: newId(), date, recurrence_group: group };
+    if (card) { tx.invoice_month = invoiceMonthFor(card, date); tx.paid = true; }
+    else if (base.paid === undefined || i > 0) tx.paid = date <= t;
+    out.push(tx);
+  }
+  return out;
+}
+
+const alive = (r) => !r.deleted_at;
+
+/** Resumo de uma fatura. */
+export function invoiceSummary(card, ym, transactions, today = todayStr()) {
+  let total = 0, paidAmount = 0;
+  const items = [];
+  for (const tx of transactions) {
+    if (!alive(tx) || tx.card_id !== card.id || tx.invoice_month !== ym) continue;
+    if (tx.type === 'expense') { total += tx.amount; items.push(tx); }
+    else if (tx.type === 'income') { total -= tx.amount; items.push(tx); } // estorno/crédito no cartão
+    else if (tx.type === 'card_payment') paidAmount += tx.amount;
+  }
+  const closing = closingDate(card, ym);
+  const due = dueDate(card, ym);
+  let status = today < closing ? 'aberta' : 'fechada';
+  if (total > 0 && paidAmount >= total) status = 'paga';
+  else if (status === 'fechada' && today > due && paidAmount < total) status = 'atrasada';
+  return { ym, total, paid: paidAmount, remaining: Math.max(0, total - paidAmount), closing, due, status, items };
+}
+
+/** Limite usado = compras no cartão − créditos − pagamentos. Calculado, nunca gravado. */
+export function cardLimitUsed(card, transactions) {
+  let used = 0;
+  for (const tx of transactions) {
+    if (!alive(tx) || tx.card_id !== card.id) continue;
+    if (tx.type === 'expense') used += tx.amount;
+    else if (tx.type === 'income' || tx.type === 'card_payment') used -= tx.amount;
+  }
+  return Math.max(0, used);
+}
+
+// ---------- Contas ----------
+
+/** Efeito de um lançamento no saldo de uma conta (em centavos). Despesa no cartão não mexe na conta. */
+export function effectOnAccount(tx, accountId) {
+  if (!alive(tx) || !tx.paid) return 0;
+  if (tx.type === 'transfer') {
+    let e = 0;
+    if (tx.account_id === accountId) e -= tx.amount;
+    if (tx.to_account_id === accountId) e += tx.amount;
+    return e;
+  }
+  if (tx.card_id && tx.type !== 'card_payment') return 0;
+  if (tx.account_id !== accountId) return 0;
+  if (tx.type === 'income') return tx.amount;
+  if (tx.type === 'expense' || tx.type === 'card_payment') return -tx.amount;
+  return 0;
+}
+
+export function accountBalance(account, transactions) {
+  return transactions.reduce((s, tx) => s + effectOnAccount(tx, account.id), account.initial_balance || 0);
+}
+
+// ---------- Relatórios ----------
+// Transferências e pagamentos de fatura NÃO contam como receita/despesa (a despesa já foi contada na compra).
+
+export function monthTotals(transactions, ym) {
+  let income = 0, expense = 0;
+  for (const tx of transactions) {
+    if (!alive(tx) || monthOf(tx.date) !== ym) continue;
+    if (tx.type === 'income' && !tx.card_id) income += tx.amount;
+    else if (tx.type === 'expense') expense += tx.amount;
+    else if (tx.type === 'income' && tx.card_id) expense -= tx.amount; // estorno reduz despesa
+  }
+  return { income, expense, result: income - expense };
+}
+
+export function byCategory(transactions, ym, type = 'expense') {
+  const map = new Map();
+  for (const tx of transactions) {
+    if (!alive(tx) || monthOf(tx.date) !== ym || tx.type !== type) continue;
+    if (type === 'income' && tx.card_id) continue;
+    const k = tx.category_id || null;
+    map.set(k, (map.get(k) || 0) + tx.amount);
+  }
+  return [...map.entries()].map(([category_id, total]) => ({ category_id, total })).sort((a, b) => b.total - a.total);
+}
+
+export function monthlyEvolution(transactions, endYm, months = 6) {
+  const out = [];
+  for (let i = months - 1; i >= 0; i--) {
+    const ym = addMonthsYm(endYm, -i);
+    out.push({ ym, ...monthTotals(transactions, ym) });
+  }
+  return out;
+}
+
+const csvCell = (v) => {
+  const s = String(v ?? '');
+  return /[;"\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
+
+/** CSV com ";" e vírgula decimal (abre direto no Excel em português). */
+export function toCSV(transactions, lookups) {
+  const typeName = { income: 'Receita', expense: 'Despesa', transfer: 'Transferência', card_payment: 'Pagamento de fatura' };
+  const head = ['Data', 'Tipo', 'Descrição', 'Categoria', 'Conta/Cartão', 'Valor', 'Parcela', 'Pago'];
+  const rows = transactions.filter(alive).sort((a, b) => a.date.localeCompare(b.date)).map((tx) => {
+    const signed = tx.type === 'income' ? tx.amount : -tx.amount;
+    const where = tx.card_id ? lookups.card(tx.card_id) : lookups.account(tx.account_id);
+    return [
+      tx.date.split('-').reverse().join('/'), typeName[tx.type] || tx.type, tx.description,
+      lookups.category(tx.category_id), where,
+      formatBRL(signed).replace('R$ ', ''),
+      tx.installment_total > 1 ? `${tx.installment_no}/${tx.installment_total}` : '',
+      tx.paid ? 'Sim' : 'Não',
+    ];
+  });
+  return [head, ...rows].map((r) => r.map(csvCell).join(';')).join('\r\n');
+}
+
+// ---------- Categorias padrão ----------
+
+export const DEFAULT_CATEGORIES = [
+  ['expense', 'Alimentação', '🍽️', '#e8833a'],
+  ['expense', 'Mercado', '🛒', '#d4a017'],
+  ['expense', 'Moradia', '🏠', '#7a5c3e'],
+  ['expense', 'Transporte', '🚗', '#3a78e8'],
+  ['expense', 'Saúde', '💊', '#e04f5f'],
+  ['expense', 'Educação', '📚', '#6b5bd6'],
+  ['expense', 'Lazer', '🎉', '#d14fb0'],
+  ['expense', 'Compras', '🛍️', '#2aa198'],
+  ['expense', 'Assinaturas', '📺', '#8a8f98'],
+  ['expense', 'Contas e serviços', '💡', '#e0b04f'],
+  ['expense', 'Outros', '📦', '#9aa0a6'],
+  ['income', 'Salário', '💼', '#1f9d55'],
+  ['income', 'Freelance', '🧾', '#38b26b'],
+  ['income', 'Rendimentos', '📈', '#2f855a'],
+  ['income', 'Outras receitas', '💰', '#68a35b'],
+];

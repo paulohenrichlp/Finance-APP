@@ -1,0 +1,148 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as C from '../js/core.js';
+
+let seq = 0;
+const newId = () => `id${++seq}`;
+const card = { id: 'c1', closing_day: 5, due_day: 12, limit: 500000 };
+const cardLate = { id: 'c2', closing_day: 28, due_day: 7 }; // vence no mês seguinte
+
+test('parseBRL converte texto em centavos inteiros', () => {
+  assert.equal(C.parseBRL('1.234,56'), 123456);
+  assert.equal(C.parseBRL('R$ 10'), 1000);
+  assert.equal(C.parseBRL('12,5'), 1250);
+  assert.equal(C.parseBRL('0,01'), 1);
+  assert.equal(C.parseBRL(''), 0);
+  assert.equal(C.parseBRL('-3,00'), -300);
+  assert.throws(() => C.parseBRL('abc'));
+  assert.throws(() => C.parseBRL('1,234'));
+  assert.throws(() => C.parseBRL(1.5));
+});
+
+test('formatBRL', () => {
+  assert.equal(C.formatBRL(123456), 'R$ 1.234,56');
+  assert.equal(C.formatBRL(-5), '-R$ 0,05');
+  assert.equal(C.formatBRL(100000000), 'R$ 1.000.000,00');
+  assert.equal(C.formatBRL(100, { sign: true }), '+R$ 1,00');
+});
+
+test('0,1 + 0,2 em centavos não tem erro de ponto flutuante', () => {
+  assert.equal(C.parseBRL('0,10') + C.parseBRL('0,20'), C.parseBRL('0,30'));
+});
+
+test('splitCents: soma exata e sobra na 1ª parcela', () => {
+  assert.deepEqual(C.splitCents(10000, 3), [3334, 3333, 3333]);
+  const parts = C.splitCents(99999, 7);
+  assert.equal(parts.reduce((a, b) => a + b, 0), 99999);
+  assert.throws(() => C.splitCents(100, 0));
+});
+
+test('datas: soma de meses com fim de mês', () => {
+  assert.equal(C.addMonthsYm('2026-11', 3), '2027-02');
+  assert.equal(C.addMonthsYm('2026-01', -1), '2025-12');
+  assert.equal(C.addMonthsDate('2026-01-31', 1), '2026-02-28');
+  assert.equal(C.addMonthsDate('2026-01-31', 2), '2026-03-31');
+  assert.equal(C.addMonthsDate('2027-12-31', 2), '2028-02-29'); // bissexto
+});
+
+test('fatura: compra antes do fechamento fica no mês; no dia do fechamento ou depois vai para a próxima', () => {
+  assert.equal(C.invoiceMonthFor(card, '2026-12-04'), '2026-12');
+  assert.equal(C.invoiceMonthFor(card, '2026-12-05'), '2027-01');
+  assert.equal(C.invoiceMonthFor(card, '2026-12-31'), '2027-01');
+});
+
+test('fatura: fechamento no dia 31 em fevereiro usa o último dia do mês', () => {
+  const c = { id: 'x', closing_day: 31, due_day: 10 };
+  assert.equal(C.closingDate(c, '2027-02'), '2027-02-28');
+  assert.equal(C.invoiceMonthFor(c, '2027-02-27'), '2027-02');
+  assert.equal(C.invoiceMonthFor(c, '2027-02-28'), '2027-03');
+});
+
+test('vencimento no mesmo mês ou no seguinte', () => {
+  assert.equal(C.dueDate(card, '2026-12'), '2026-12-12');
+  assert.equal(C.dueDate(cardLate, '2026-12'), '2027-01-07');
+});
+
+test('compra parcelada em 3x gera 3 lançamentos em faturas seguidas', () => {
+  const txs = C.buildTransactions(
+    { type: 'expense', amount: 10000, date: '2026-12-10', description: 'TV', card_id: 'c1' },
+    { installments: 3, card, newId, today: '2026-12-10' });
+  assert.equal(txs.length, 3);
+  assert.deepEqual(txs.map((t) => t.invoice_month), ['2027-01', '2027-02', '2027-03']);
+  assert.deepEqual(txs.map((t) => t.amount), [3334, 3333, 3333]);
+  assert.ok(txs.every((t) => t.installment_group === txs[0].installment_group));
+  assert.deepEqual(txs.map((t) => t.installment_no), [1, 2, 3]);
+});
+
+test('parcelamento fora do cartão é recusado; valor zero é recusado', () => {
+  assert.throws(() => C.buildTransactions({ type: 'expense', amount: 100, date: '2026-12-01' }, { installments: 2, newId }));
+  assert.throws(() => C.buildTransactions({ type: 'expense', amount: 0, date: '2026-12-01' }, { newId }));
+});
+
+test('repetição mensal: futuros ficam pendentes', () => {
+  const txs = C.buildTransactions(
+    { type: 'expense', amount: 5000, date: '2026-12-01', account_id: 'a1', paid: true },
+    { repeatMonths: 3, newId, today: '2026-12-01' });
+  assert.deepEqual(txs.map((t) => t.date), ['2026-12-01', '2027-01-01', '2027-02-01']);
+  assert.deepEqual(txs.map((t) => t.paid), [true, false, false]);
+});
+
+test('saldo: despesa no cartão não reduz conta; pagamento da fatura reduz', () => {
+  const acc = { id: 'a1', initial_balance: 100000 };
+  const txs = [
+    { type: 'income', amount: 50000, account_id: 'a1', paid: true, date: '2026-12-01' },
+    { type: 'expense', amount: 2000, account_id: 'a1', paid: true, date: '2026-12-02' },
+    { type: 'expense', amount: 9999, account_id: 'a1', paid: false, date: '2026-12-20' }, // pendente
+    { type: 'expense', amount: 30000, card_id: 'c1', paid: true, date: '2026-12-03', invoice_month: '2026-12' },
+    { type: 'expense', amount: 7777, account_id: 'a1', paid: true, date: '2026-12-03', deleted_at: '2026-12-04' },
+  ];
+  assert.equal(C.accountBalance(acc, txs), 148000);
+  txs.push({ type: 'card_payment', amount: 30000, account_id: 'a1', card_id: 'c1', invoice_month: '2026-12', paid: true, date: '2026-12-12' });
+  assert.equal(C.accountBalance(acc, txs), 118000);
+});
+
+test('transferência mexe nas duas contas e não entra em receita/despesa', () => {
+  const a = { id: 'a', initial_balance: 0 }, b = { id: 'b', initial_balance: 0 };
+  const txs = [{ type: 'transfer', amount: 1500, account_id: 'a', to_account_id: 'b', paid: true, date: '2026-12-01' }];
+  assert.equal(C.accountBalance(a, txs), -1500);
+  assert.equal(C.accountBalance(b, txs), 1500);
+  assert.deepEqual(C.monthTotals(txs, '2026-12'), { income: 0, expense: 0, result: 0 });
+});
+
+test('resumo da fatura e status', () => {
+  const txs = [
+    { type: 'expense', amount: 10000, card_id: 'c1', invoice_month: '2026-12', date: '2026-11-20' },
+    { type: 'income', amount: 1000, card_id: 'c1', invoice_month: '2026-12', date: '2026-11-21' }, // estorno
+    { type: 'expense', amount: 5000, card_id: 'c1', invoice_month: '2027-01', date: '2026-12-06' },
+  ];
+  assert.equal(C.invoiceSummary(card, '2026-12', txs, '2026-12-01').status, 'aberta');
+  const s = C.invoiceSummary(card, '2026-12', txs, '2026-12-06');
+  assert.equal(s.total, 9000);
+  assert.equal(s.status, 'fechada');
+  assert.equal(C.invoiceSummary(card, '2026-12', txs, '2026-12-13').status, 'atrasada');
+  txs.push({ type: 'card_payment', amount: 9000, card_id: 'c1', account_id: 'a1', invoice_month: '2026-12', date: '2026-12-12' });
+  assert.equal(C.invoiceSummary(card, '2026-12', txs, '2026-12-13').status, 'paga');
+  assert.equal(C.cardLimitUsed(card, txs), 5000);
+});
+
+test('relatórios: pagamento de fatura não é despesa; compra no cartão é', () => {
+  const txs = [
+    { type: 'expense', amount: 3000, card_id: 'c1', category_id: 'food', date: '2026-12-02' },
+    { type: 'expense', amount: 1000, account_id: 'a1', category_id: 'food', date: '2026-12-03' },
+    { type: 'expense', amount: 500, account_id: 'a1', category_id: 'fun', date: '2026-12-03' },
+    { type: 'card_payment', amount: 3000, account_id: 'a1', card_id: 'c1', date: '2026-12-12' },
+    { type: 'income', amount: 10000, account_id: 'a1', date: '2026-12-05' },
+  ];
+  assert.deepEqual(C.monthTotals(txs, '2026-12'), { income: 10000, expense: 4500, result: 5500 });
+  assert.deepEqual(C.byCategory(txs, '2026-12'), [{ category_id: 'food', total: 4000 }, { category_id: 'fun', total: 500 }]);
+  const evo = C.monthlyEvolution(txs, '2026-12', 3);
+  assert.deepEqual(evo.map((e) => e.ym), ['2026-10', '2026-11', '2026-12']);
+});
+
+test('CSV com ponto e vírgula e aspas', () => {
+  const csv = C.toCSV(
+    [{ type: 'expense', amount: 123456, date: '2026-12-01', description: 'Pão; leite "integral"', account_id: 'a1', paid: true }],
+    { card: () => '', account: () => 'Nubank', category: () => 'Mercado' });
+  const line = csv.split('\r\n')[1];
+  assert.equal(line, '01/12/2026;Despesa;"Pão; leite ""integral""";Mercado;Nubank;-1.234,56;;Sim');
+});
