@@ -1,0 +1,817 @@
+import * as C from './core.js';
+import * as DB from './db.js';
+import * as Sync from './sync.js';
+
+const VERSION = '1.0.0';
+const S = { accounts: [], categories: [], cards: [], transactions: [] };
+const ui = { month: C.monthOf(C.todayStr()), txFilter: 'all', search: '', reportType: 'expense' };
+
+// ---------- utilidades ----------
+const $ = (s, el = document) => el.querySelector(s);
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const brl = (c, o) => C.formatBRL(c, o);
+const today = () => C.todayStr();
+const nowIso = () => new Date().toISOString();
+const live = (arr) => arr.filter((r) => !r.deleted_at);
+const byId = (table, id) => S[table].find((r) => r.id === id);
+const uuid = () => (crypto.randomUUID ? crypto.randomUUID() : '10000000-1000-4000-8000-100000000000'.replace(/[018]/g,
+  (c) => (c ^ (crypto.getRandomValues(new Uint8Array(1))[0] & (15 >> (c / 4)))).toString(16)));
+
+const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+function monthLabel(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString('pt-BR', { month: 'long', year: 'numeric', timeZone: 'UTC' });
+}
+function dayLabel(d) {
+  const { y, m, d: dd } = C.parseYmd(d);
+  const s = new Date(Date.UTC(y, m - 1, dd)).toLocaleDateString('pt-BR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
+  if (d === today()) return 'Hoje, ' + s.split(', ')[1];
+  return cap(s);
+}
+const shortDate = (d) => d.split('-').reverse().slice(0, 2).join('/');
+
+function toast(msg) {
+  const t = $('#toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+function catOf(id) { return byId('categories', id) || { name: 'Sem categoria', icon: '❔', color: '#9aa0a6' }; }
+function accName(id) { return byId('accounts', id)?.name || '—'; }
+function cardName(id) { return byId('cards', id)?.name || '—'; }
+const activeAccounts = () => live(S.accounts).filter((a) => !a.archived).sort((a, b) => a.name.localeCompare(b.name));
+const activeCards = () => live(S.cards).filter((c) => !c.archived).sort((a, b) => a.name.localeCompare(b.name));
+const cats = (type) => live(S.categories).filter((c) => c.type === type).sort((a, b) => a.name.localeCompare(b.name));
+
+// ---------- persistência ----------
+async function loadAll() {
+  for (const t of DB.TABLES) S[t] = await DB.getAll(t);
+}
+
+async function save(table, rows) {
+  const ts = nowIso();
+  rows = rows.map((r) => ({ created_at: ts, ...r, updated_at: ts, _dirty: 1 }));
+  await DB.putMany(table, rows);
+  const map = new Map(S[table].map((r) => [r.id, r]));
+  for (const r of rows) map.set(r.id, r);
+  S[table] = [...map.values()];
+  scheduleSync();
+  render();
+}
+const softDelete = (table, rows) => save(table, rows.map((r) => ({ ...r, deleted_at: nowIso() })));
+
+async function seedDefaults() {
+  if (!live(S.categories).length) {
+    await save('categories', C.DEFAULT_CATEGORIES.map(([type, name, icon, color]) => ({ id: uuid(), type, name, icon, color, parent_id: null })));
+  }
+  if (!live(S.accounts).length) {
+    await save('accounts', [
+      { id: uuid(), name: 'Conta corrente', kind: 'corrente', initial_balance: 0, archived: false },
+      { id: uuid(), name: 'Carteira', kind: 'dinheiro', initial_balance: 0, archived: false },
+    ]);
+  }
+}
+
+// ---------- sincronização ----------
+let syncTimer;
+function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => runSync(), 1500); updateDot(); }
+
+function updateDot(state) {
+  const dot = $('#sync-dot');
+  if (!Sync.getConfig() || !Sync.getSession()) { dot.className = 'sync-dot'; dot.title = 'Sem nuvem (dados só neste aparelho)'; return; }
+  const dirty = DB.TABLES.some((t) => S[t].some((r) => r._dirty));
+  dot.className = 'sync-dot ' + (state === 'err' ? 'err' : dirty ? 'pending' : 'ok');
+  dot.title = state === 'err' ? 'Erro ao sincronizar' : dirty ? 'Alterações a enviar' : 'Sincronizado';
+}
+
+async function runSync({ manual = false } = {}) {
+  try {
+    const r = await Sync.sync();
+    if (r?.pulled || r?.pushed) await loadAll();
+    updateDot();
+    if (r?.pulled) render();
+    if (manual) toast(r.offline ? 'Sem internet: os dados ficam salvos aqui' : r.skipped ? 'Nuvem não configurada' : `Sincronizado (${r.pushed} enviados, ${r.pulled} recebidos)`);
+    return r;
+  } catch (e) {
+    updateDot('err');
+    if (manual) toast('Erro: ' + e.message);
+    if (!Sync.getSession()) render();
+  }
+}
+
+// ---------- folha inferior (modal) ----------
+function openSheet(title, html, mount) {
+  const sh = $('#sheet');
+  sh.innerHTML = `<div class="grab"></div><div class="sheet-head"><h3>${esc(title)}</h3>
+    <button class="icon-btn" data-action="close-sheet" aria-label="Fechar">✕</button></div>${html}`;
+  sh.hidden = false; $('#sheet-backdrop').hidden = false;
+  document.body.style.overflow = 'hidden';
+  mount?.(sh);
+}
+function closeSheet() {
+  $('#sheet').hidden = true; $('#sheet-backdrop').hidden = true; $('#sheet').innerHTML = '';
+  document.body.style.overflow = '';
+}
+
+// Campo de valor: digita só números, o app desloca os centavos (como na maquininha).
+function bindAmount(input, onChange) {
+  const set = (c) => { input.value = brl(c); input.dataset.cents = c; onChange?.(c); };
+  input.addEventListener('input', () => {
+    const digits = input.value.replace(/\D/g, '').replace(/^0+/, '').slice(0, 11);
+    set(Number(digits || 0));
+  });
+  input.addEventListener('focus', () => setTimeout(() => input.setSelectionRange(input.value.length, input.value.length)));
+  set(Number(input.dataset.cents || 0));
+}
+const centsOf = (input) => Number(input.dataset.cents || 0);
+
+// ---------- gráficos (SVG) ----------
+function donut(items, size = 130) {
+  const total = items.reduce((s, i) => s + i.value, 0);
+  const r = 48, circ = 2 * Math.PI * r;
+  let off = 0;
+  const arcs = total ? items.map((i) => {
+    const len = (i.value / total) * circ;
+    const a = `<circle r="${r}" cx="60" cy="60" fill="none" stroke="${esc(i.color)}" stroke-width="18"
+      stroke-dasharray="${len} ${circ - len}" stroke-dashoffset="${-off}"/>`;
+    off += len; return a;
+  }).join('') : `<circle r="${r}" cx="60" cy="60" fill="none" stroke="var(--line)" stroke-width="18"/>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 120 120" role="img" aria-label="Gráfico por categoria">
+    <g transform="rotate(-90 60 60)">${arcs}</g></svg>`;
+}
+
+function bars(evo) {
+  const w = 320, h = 150, pad = 18, n = evo.length;
+  const max = Math.max(1, ...evo.flatMap((e) => [e.income, e.expense]));
+  const slot = (w - 10) / n, bw = Math.min(16, slot / 3);
+  const body = evo.map((e, i) => {
+    const x = 5 + i * slot + slot / 2;
+    const hi = (e.income / max) * (h - pad - 6), he = (e.expense / max) * (h - pad - 6);
+    const [y, m] = e.ym.split('-');
+    const lbl = new Date(Date.UTC(+y, +m - 1, 1)).toLocaleDateString('pt-BR', { month: 'short', timeZone: 'UTC' }).replace('.', '');
+    return `<rect x="${x - bw - 1}" y="${h - pad - hi}" width="${bw}" height="${hi}" rx="3" fill="var(--income)"><title>Receitas ${brl(e.income)}</title></rect>
+      <rect x="${x + 1}" y="${h - pad - he}" width="${bw}" height="${he}" rx="3" fill="var(--expense)"><title>Despesas ${brl(e.expense)}</title></rect>
+      <text x="${x}" y="${h - 4}" text-anchor="middle">${lbl}</text>`;
+  }).join('');
+  return `<svg class="bars" viewBox="0 0 ${w} ${h}" width="100%" role="img" aria-label="Evolução mensal">
+    <line x1="0" x2="${w}" y1="${h - pad}" y2="${h - pad}" stroke="var(--line)"/>${body}</svg>
+    <div class="row small muted" style="justify-content:center;gap:14px;margin-top:4px">
+      <span><span class="income">■</span> Receitas</span><span><span class="expense">■</span> Despesas</span></div>`;
+}
+
+function categoryBreakdown(ym, type, limit = 99) {
+  const rows = C.byCategory(S.transactions, ym, type);
+  const total = rows.reduce((s, r) => s + r.total, 0);
+  const items = rows.map((r) => { const c = catOf(r.category_id); return { ...r, name: c.name, icon: c.icon, color: c.color || '#9aa0a6', value: r.total }; });
+  let shown = items.slice(0, limit);
+  if (items.length > limit) {
+    const rest = items.slice(limit).reduce((s, i) => s + i.value, 0);
+    shown = [...shown, { name: 'Outras', icon: '…', color: '#9aa0a6', value: rest, total: rest }];
+  }
+  return { total, items: shown };
+}
+
+// ---------- telas ----------
+const monthNav = () => `<div class="month-nav">
+  <button data-action="month" data-d="-1" aria-label="Mês anterior">‹</button>
+  <strong>${cap(monthLabel(ui.month))}</strong>
+  <button data-action="month" data-d="1" aria-label="Próximo mês">›</button></div>`;
+
+function txRow(tx) {
+  const c = catOf(tx.category_id);
+  let icon = c.icon, color = c.color, title = tx.description || c.name, sub = c.name, amt = '', cls = '';
+  if (tx.type === 'transfer') {
+    icon = '🔁'; color = '#0f766e'; title = tx.description || 'Transferência';
+    sub = `${accName(tx.account_id)} → ${accName(tx.to_account_id)}`; amt = brl(tx.amount);
+  } else if (tx.type === 'card_payment') {
+    icon = '💳'; color = '#0f766e'; title = tx.description || 'Pagamento de fatura';
+    sub = `${cardName(tx.card_id)} · ${accName(tx.account_id)}`; amt = '-' + brl(tx.amount); cls = 'expense';
+  } else {
+    sub += ' · ' + (tx.card_id ? '💳 ' + cardName(tx.card_id) : accName(tx.account_id));
+    const neg = tx.type === 'expense';
+    amt = (neg ? '-' : '+') + brl(tx.amount); cls = neg ? 'expense' : 'income';
+  }
+  const parc = tx.installment_total > 1 ? ` <span class="badge">${tx.installment_no}/${tx.installment_total}</span>` : '';
+  const pend = !tx.paid && !tx.card_id ? ' <span class="badge pend">pendente</span>' : '';
+  return `<li data-action="edit-tx" data-id="${tx.id}">
+    <div class="ico" style="background:${esc(color)}22">${esc(icon)}</div>
+    <div class="grow"><div class="t">${esc(title)}${parc}${pend}</div><div class="small muted t">${esc(sub)}</div></div>
+    <div class="amt ${cls}">${amt}</div></li>`;
+}
+
+function renderHome() {
+  const ym = C.monthOf(today());
+  const accs = activeAccounts();
+  const balances = accs.map((a) => ({ a, bal: C.accountBalance(a, S.transactions) }));
+  const total = balances.reduce((s, b) => s + b.bal, 0);
+  const mt = C.monthTotals(S.transactions, ym);
+  const pend = live(S.transactions).filter((t) => !t.paid && !t.card_id && t.type !== 'transfer')
+    .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5);
+  const cards = activeCards();
+  const br = categoryBreakdown(ym, 'expense', 5);
+
+  return `
+  <div class="card">
+    <h2>Saldo em contas</h2>
+    <div class="big ${total < 0 ? 'expense' : ''}">${brl(total)}</div>
+    <div class="grid2" style="margin-top:12px">
+      <div class="stat"><div class="small muted">Receitas em ${monthLabel(ym).split(' ')[0]}</div><div class="v income">${brl(mt.income)}</div></div>
+      <div class="stat"><div class="small muted">Despesas em ${monthLabel(ym).split(' ')[0]}</div><div class="v expense">${brl(mt.expense)}</div></div>
+    </div>
+  </div>
+
+  <div class="card"><h2>Contas <button class="btn ghost sm" data-action="new-account">+ Conta</button></h2>
+    <ul class="list">${balances.map(({ a, bal }) => `<li data-action="edit-account" data-id="${a.id}">
+      <div class="ico" style="background:var(--accent-soft)">${a.kind === 'dinheiro' ? '💵' : a.kind === 'poupanca' ? '🐷' : '🏦'}</div>
+      <div class="grow t">${esc(a.name)}</div><div class="amt ${bal < 0 ? 'expense' : ''}">${brl(bal)}</div></li>`).join('') || '<li class="muted">Nenhuma conta</li>'}</ul>
+  </div>
+
+  ${cards.length ? `<div class="card"><h2>Faturas atuais</h2><ul class="list">${cards.map((c) => {
+    const inv = C.invoiceSummary(c, C.invoiceMonthFor(c, today()), S.transactions);
+    return `<li data-action="go" data-href="#/fatura/${c.id}/${inv.ym}">
+      <div class="ico" style="background:${esc(c.color || '#6b5bd6')}22">💳</div>
+      <div class="grow"><div class="t">${esc(c.name)}</div><div class="small muted">Fecha ${shortDate(inv.closing)} · vence ${shortDate(inv.due)}</div></div>
+      <div class="amt expense">${brl(inv.total)}</div></li>`;
+  }).join('')}</ul></div>` : ''}
+
+  ${pend.length ? `<div class="card"><h2>Próximas contas</h2><ul class="list">${pend.map((t) => `<li data-action="edit-tx" data-id="${t.id}">
+      <div class="grow"><div class="t">${esc(t.description || catOf(t.category_id).name)}</div>
+      <div class="small ${t.date < today() ? 'expense' : 'muted'}">${t.date < today() ? 'Venceu ' : 'Vence '}${shortDate(t.date)}</div></div>
+      <div class="amt ${t.type === 'income' ? 'income' : 'expense'}">${brl(t.amount)}</div>
+      <button class="btn sm" data-action="mark-paid" data-id="${t.id}">${t.type === 'income' ? 'Recebi' : 'Paguei'}</button></li>`).join('')}</ul></div>` : ''}
+
+  <div class="card"><h2>Despesas por categoria <a class="small" href="#/relatorios" style="color:var(--accent)">Ver relatório</a></h2>
+    ${br.total ? `<div class="donut-wrap">${donut(br.items)}<div class="legend">${br.items.map((i) => `<div><i style="background:${esc(i.color)}"></i>
+      <span class="n">${esc(i.name)}</span><span>${Math.round((i.value / br.total) * 100)}%</span></div>`).join('')}</div></div>`
+      : '<div class="empty">Sem despesas neste mês ainda.<br>Toque em <b>+</b> para registrar.</div>'}
+  </div>`;
+}
+
+function renderTransactions() {
+  const q = ui.search.trim().toLowerCase();
+  let txs = live(S.transactions).filter((t) => C.monthOf(t.date) === ui.month);
+  const f = ui.txFilter;
+  if (f === 'income') txs = txs.filter((t) => t.type === 'income');
+  if (f === 'expense') txs = txs.filter((t) => t.type === 'expense' || t.type === 'card_payment');
+  if (f === 'card') txs = txs.filter((t) => t.card_id && t.type !== 'card_payment');
+  if (f === 'transfer') txs = txs.filter((t) => t.type === 'transfer');
+  if (f === 'pending') txs = txs.filter((t) => !t.paid && !t.card_id);
+  if (q) txs = txs.filter((t) => [t.description, t.notes, catOf(t.category_id).name, accName(t.account_id), cardName(t.card_id)]
+    .some((s) => String(s || '').toLowerCase().includes(q)));
+  txs.sort((a, b) => b.date.localeCompare(a.date) || (b.created_at || '').localeCompare(a.created_at || ''));
+  const groups = new Map();
+  for (const t of txs) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
+  const mt = C.monthTotals(S.transactions, ui.month);
+  const chip = (k, l) => `<button class="chip ${ui.txFilter === k ? 'on' : ''}" data-action="tx-filter" data-k="${k}">${l}</button>`;
+
+  return `${monthNav()}
+  <div class="card"><div class="grid2">
+    <div class="stat"><div class="small muted">Receitas</div><div class="v income">${brl(mt.income)}</div></div>
+    <div class="stat"><div class="small muted">Despesas</div><div class="v expense">${brl(mt.expense)}</div></div></div>
+    <div class="spread" style="margin-top:8px"><span class="muted small">Resultado do mês</span><strong class="${mt.result < 0 ? 'expense' : 'income'}">${brl(mt.result, { sign: true })}</strong></div>
+  </div>
+  <input class="search" id="tx-search" type="search" placeholder="Buscar descrição, categoria, conta…" value="${esc(ui.search)}">
+  <div class="chips" style="margin-bottom:6px">${chip('all', 'Todos')}${chip('expense', 'Despesas')}${chip('income', 'Receitas')}${chip('card', 'Cartão')}${chip('transfer', 'Transferências')}${chip('pending', 'Pendentes')}</div>
+  <div id="tx-groups">${groups.size ? [...groups].map(([d, list]) => {
+    const net = list.reduce((s, t) => s + (t.type === 'income' ? t.amount : t.type === 'transfer' ? 0 : -t.amount), 0);
+    return `<div class="day-h"><span>${dayLabel(d)}</span><span>${brl(net, { sign: true })}</span></div>
+      <div class="card" style="padding:2px 12px"><ul class="list">${list.map(txRow).join('')}</ul></div>`;
+  }).join('') : `<div class="empty">Nenhum lançamento${q || f !== 'all' ? ' com esse filtro' : ' neste mês'}.</div>`}</div>`;
+}
+
+function renderCards() {
+  const cards = activeCards();
+  return `${cards.map((c) => {
+    const used = C.cardLimitUsed(c, S.transactions);
+    const pct = c.credit_limit ? Math.min(100, Math.round((used / c.credit_limit) * 100)) : 0;
+    const inv = C.invoiceSummary(c, C.invoiceMonthFor(c, today()), S.transactions);
+    const prev = C.invoiceSummary(c, C.addMonthsYm(inv.ym, -1), S.transactions);
+    return `<div class="card">
+      <h2><span style="color:var(--text)">💳 ${esc(c.name)}</span><button class="btn ghost sm" data-action="edit-card" data-id="${c.id}">Editar</button></h2>
+      <div class="spread small"><span class="muted">Limite usado</span><span>${brl(used)} de ${brl(c.credit_limit || 0)}</span></div>
+      <div class="bar"><i style="width:${pct}%;${pct > 85 ? 'background:var(--expense)' : ''}"></i></div>
+      <div class="spread small"><span class="muted">Disponível</span><strong>${brl((c.credit_limit || 0) - used)}</strong></div>
+      <ul class="list" style="margin-top:8px">
+        ${prev.total > 0 && prev.status !== 'paga' ? `<li data-action="go" data-href="#/fatura/${c.id}/${prev.ym}">
+          <div class="grow"><div>Fatura de ${monthLabel(prev.ym).split(' ')[0]} <span class="badge pend">${prev.status}</span></div>
+          <div class="small muted">Vence ${shortDate(prev.due)}</div></div><div class="amt expense">${brl(prev.remaining)}</div></li>` : ''}
+        <li data-action="go" data-href="#/fatura/${c.id}/${inv.ym}">
+          <div class="grow"><div>Fatura atual <span class="badge">${inv.status}</span></div>
+          <div class="small muted">Fecha ${shortDate(inv.closing)} · vence ${shortDate(inv.due)}</div></div>
+          <div class="amt expense">${brl(inv.total)}</div></li>
+      </ul></div>`;
+  }).join('') || '<div class="empty">Nenhum cartão cadastrado.</div>'}
+  <button class="btn block" data-action="new-card">+ Novo cartão</button>`;
+}
+
+function renderInvoice(cardId, ym) {
+  const c = byId('cards', cardId);
+  if (!c) return '<div class="empty">Cartão não encontrado.</div>';
+  ym = ym || C.invoiceMonthFor(c, today());
+  const inv = C.invoiceSummary(c, ym, S.transactions);
+  const items = inv.items.sort((a, b) => b.date.localeCompare(a.date));
+  const pays = live(S.transactions).filter((t) => t.type === 'card_payment' && t.card_id === c.id && t.invoice_month === ym);
+  return `<div class="month-nav">
+    <button data-action="go" data-href="#/fatura/${c.id}/${C.addMonthsYm(ym, -1)}" aria-label="Fatura anterior">‹</button>
+    <strong>${esc(c.name)} · ${cap(monthLabel(ym))}</strong>
+    <button data-action="go" data-href="#/fatura/${c.id}/${C.addMonthsYm(ym, 1)}" aria-label="Próxima fatura">›</button></div>
+  <div class="card">
+    <div class="spread"><span class="badge ${inv.status === 'atrasada' ? 'pend' : ''}">${inv.status}</span><span class="small muted">Fecha ${shortDate(inv.closing)} · vence ${shortDate(inv.due)}</span></div>
+    <div class="big" style="margin:8px 0">${brl(inv.total)}</div>
+    ${inv.paid ? `<div class="small muted">Pago: ${brl(inv.paid)} · Restante: ${brl(inv.remaining)}</div>` : ''}
+    ${inv.remaining > 0 ? `<button class="btn block" style="margin-top:10px" data-action="pay-invoice" data-card="${c.id}" data-ym="${ym}">Pagar fatura</button>` : ''}
+  </div>
+  ${pays.length ? `<div class="card" style="padding:2px 12px"><ul class="list">${pays.map(txRow).join('')}</ul></div>` : ''}
+  <div class="card" style="padding:2px 12px"><ul class="list">${items.map(txRow).join('') || '<li class="muted">Nenhuma compra nesta fatura.</li>'}</ul></div>
+  <a href="#/cartoes" class="btn ghost block">‹ Voltar aos cartões</a>`;
+}
+
+function renderReports() {
+  const type = ui.reportType;
+  const br = categoryBreakdown(ui.month, type);
+  const evo = C.monthlyEvolution(S.transactions, ui.month, 6);
+  return `${monthNav()}
+  <div class="seg"><button class="${type === 'expense' ? 'on' : ''}" data-action="report-type" data-k="expense">Despesas</button>
+    <button class="${type === 'income' ? 'on' : ''}" data-action="report-type" data-k="income">Receitas</button></div>
+  <div class="card"><h2>Por categoria <span class="${type}">${brl(br.total)}</span></h2>
+    ${br.total ? `<div class="donut-wrap" style="justify-content:center;margin-bottom:8px">${donut(br.items, 150)}</div>
+    <ul class="list">${br.items.map((i) => `<li data-action="cat-drill" data-id="${i.category_id || ''}">
+      <div class="ico" style="background:${esc(i.color)}22">${esc(i.icon)}</div>
+      <div class="grow"><div class="t">${esc(i.name)}</div><div class="bar"><i style="width:${(i.value / br.total) * 100}%;background:${esc(i.color)}"></i></div></div>
+      <div class="amt">${brl(i.value)}<div class="small muted">${((i.value / br.total) * 100).toFixed(1).replace('.', ',')}%</div></div></li>`).join('')}</ul>`
+      : '<div class="empty">Nada registrado neste mês.</div>'}
+  </div>
+  <div class="card"><h2>Evolução (6 meses)</h2>${bars(evo)}
+    <ul class="list small" style="margin-top:8px">${evo.slice().reverse().map((e) => `<li style="cursor:default">
+      <div class="grow">${cap(monthLabel(e.ym))}</div>
+      <div class="income">${brl(e.income)}</div><div class="expense">${brl(e.expense)}</div>
+      <strong class="${e.result < 0 ? 'expense' : 'income'}" style="min-width:90px;text-align:right">${brl(e.result, { sign: true })}</strong></li>`).join('')}</ul>
+  </div>
+  <div class="card"><h2>Exportar</h2><div class="grid2">
+    <button class="btn ghost" data-action="export-csv" data-scope="month">CSV do mês</button>
+    <button class="btn ghost" data-action="export-csv" data-scope="all">CSV completo</button></div>
+    <p class="small muted">Abre no Excel (separado por ponto e vírgula).</p></div>`;
+}
+
+function renderSettings() {
+  const cfg = Sync.getConfig(), ses = Sync.getSession();
+  let cloud;
+  if (!cfg) {
+    cloud = `<p class="small muted">Cole os dados do seu projeto Supabase (Project Settings → API). Veja o guia LEIA-ME.</p>
+      <form id="cfg-form"><div class="field"><label>Project URL</label><input name="url" type="url" placeholder="https://xxxx.supabase.co" required autocapitalize="off"></div>
+      <div class="field"><label>Chave pública (anon / publishable)</label><input name="key" required autocapitalize="off" autocomplete="off"></div>
+      <button class="btn block">Salvar</button></form>`;
+  } else if (!ses) {
+    cloud = `<p class="small muted">Projeto: ${esc(cfg.url)}</p>
+      <form id="login-form"><div class="field"><label>E-mail</label><input name="email" type="email" required autocomplete="username"></div>
+      <div class="field"><label>Senha</label><input name="password" type="password" required autocomplete="current-password"></div>
+      <button class="btn block">Entrar e sincronizar</button></form>
+      <button class="btn ghost block" style="margin-top:8px" data-action="reset-cfg">Trocar projeto</button>`;
+  } else {
+    cloud = `<div class="spread"><span>Conectado como</span><strong>${esc(ses.email || '')}</strong></div>
+      <div class="spread small muted" style="margin:6px 0 10px"><span>Última sincronização</span><span id="last-sync">—</span></div>
+      <div class="grid2"><button class="btn" data-action="sync-now">Sincronizar agora</button><button class="btn ghost" data-action="logout">Sair</button></div>`;
+  }
+  const accs = live(S.accounts).sort((a, b) => a.archived - b.archived || a.name.localeCompare(b.name));
+  return `
+  <div class="card"><h2>☁️ Nuvem (Supabase)</h2>${cloud}</div>
+  <div class="card"><h2>Contas <button class="btn ghost sm" data-action="new-account">+ Conta</button></h2>
+    <ul class="list">${accs.map((a) => `<li data-action="edit-account" data-id="${a.id}"><div class="grow t">${esc(a.name)}${a.archived ? ' <span class="badge">arquivada</span>' : ''}</div>
+      <div class="amt">${brl(C.accountBalance(a, S.transactions))}</div></li>`).join('')}</ul></div>
+  <div class="card"><h2>Categorias <button class="btn ghost sm" data-action="new-category">+ Categoria</button></h2>
+    ${['expense', 'income'].map((t) => `<div class="small muted" style="margin-top:6px">${t === 'expense' ? 'Despesas' : 'Receitas'}</div>
+      <ul class="list">${cats(t).map((c) => `<li data-action="edit-category" data-id="${c.id}">
+      <div class="ico" style="background:${esc(c.color)}22">${esc(c.icon)}</div><div class="grow t">${esc(c.name)}</div></li>`).join('')}</ul>`).join('')}
+  </div>
+  <div class="card"><h2>Backup</h2><div class="grid2">
+    <button class="btn ghost" data-action="export-json">Exportar backup</button>
+    <label class="btn ghost">Importar backup<input type="file" id="import-file" accept=".json,application/json" hidden></label></div>
+    <p class="small muted">O backup é um arquivo .json com todos os seus dados.</p></div>
+  <p class="small muted" style="text-align:center">Finanças v${VERSION}</p>`;
+}
+
+function renderWelcome() {
+  return `<div class="welcome"><div class="logo">💰</div><h2>Bem-vindo ao Finanças</h2>
+    <p>Seu controle financeiro pessoal. Os dados ficam no aparelho e funcionam sem internet.</p>
+    <button class="btn block" data-action="start-local">Começar</button>
+    <p class="small">Já usa em outro aparelho ou quer configurar a nuvem agora?</p>
+    <button class="btn ghost block" data-action="start-cloud">Conectar ao Supabase</button></div>`;
+}
+
+// ---------- roteamento ----------
+const TITLES = { inicio: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', relatorios: 'Relatórios', ajustes: 'Ajustes', fatura: 'Fatura' };
+const onboarded = () => localStorage.getItem('financas.onboarded') === '1';
+
+function render() {
+  const [name = 'inicio', ...args] = location.hash.replace(/^#\/?/, '').split('/');
+  const view = $('#view');
+  const y = name === render.last ? window.scrollY : 0;
+  let html;
+  if (!onboarded() && name !== 'ajustes') { html = renderWelcome(); $('#title').textContent = 'Finanças'; }
+  else {
+    const fn = { inicio: renderHome, lancamentos: renderTransactions, cartoes: renderCards, relatorios: renderReports, ajustes: renderSettings, fatura: renderInvoice }[name] || renderHome;
+    html = fn(...args);
+    $('#title').textContent = TITLES[name] || 'Finanças';
+  }
+  const searchFocused = document.activeElement?.id === 'tx-search';
+  view.innerHTML = html;
+  document.querySelectorAll('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === (name === 'fatura' ? 'cartoes' : name)));
+  if (searchFocused) { const s = $('#tx-search'); s.focus(); s.setSelectionRange(s.value.length, s.value.length); }
+  if (name === 'ajustes') DB.getMeta('lastSync').then((v) => { const el = $('#last-sync'); if (el && v) el.textContent = new Date(v).toLocaleString('pt-BR'); });
+  window.scrollTo(0, y);
+  render.last = name;
+}
+
+// ---------- formulário de lançamento ----------
+function txForm(existing) {
+  const editing = !!existing;
+  if (existing?.type === 'card_payment') return payForm(existing.card_id, existing.invoice_month, existing);
+  if (!activeAccounts().length && !activeCards().length) { toast('Crie uma conta primeiro'); return accountForm(); }
+  const last = localStorage.getItem('financas.lastSource');
+  const f = existing ? {
+    ...existing, source: existing.card_id ? 'card:' + existing.card_id : 'acc:' + existing.account_id,
+  } : {
+    type: 'expense', amount: 0, description: '', category_id: null, date: today(), paid: true, notes: '',
+    source: last && (byId('accounts', last.slice(4)) || byId('cards', last.slice(5))) ? last
+      : 'acc:' + (activeAccounts().find((a) => a.kind === 'corrente') || activeAccounts()[0])?.id,
+    to_account_id: activeAccounts()[1]?.id, installments: 1, repeat: 1,
+  };
+
+  const sourceOptions = () => {
+    const a = activeAccounts().map((x) => `<option value="acc:${x.id}">🏦 ${esc(x.name)}</option>`).join('');
+    const c = f.type === 'expense' || (f.type === 'income' && f.card_id) ? activeCards().map((x) => `<option value="card:${x.id}">💳 ${esc(x.name)}</option>`).join('') : '';
+    return a + c;
+  };
+
+  const html = `
+    ${editing ? '' : `<div class="seg" id="f-type">
+      <button type="button" data-t="expense">Despesa</button><button type="button" data-t="income">Receita</button><button type="button" data-t="transfer">Transferência</button></div>`}
+    <input class="amount-input" id="f-amount" inputmode="numeric" autocomplete="off" aria-label="Valor" data-cents="${f.amount || 0}">
+    <div id="f-cat-wrap" class="field"><label>Categoria</label><div class="cat-grid" id="f-cats"></div></div>
+    <div class="field"><label>Descrição</label><input id="f-desc" value="${esc(f.description)}" placeholder="Opcional" maxlength="120"></div>
+    <div id="f-src-wrap" class="field"><label id="f-src-label">Pago com</label><select id="f-src"></select></div>
+    <div id="f-to-wrap" class="field"><label>Para a conta</label><select id="f-to">${activeAccounts().map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Data</label><input id="f-date" type="date" value="${f.date}" required>
+      <div class="quick"><button type="button" class="chip" data-q="0">Hoje</button><button type="button" class="chip" data-q="-1">Ontem</button></div></div>
+    ${editing ? '' : `<div class="grid2">
+      <div class="field" id="f-inst-wrap"><label>Parcelas</label><select id="f-inst">${Array.from({ length: 24 }, (_, i) => `<option value="${i + 1}">${i === 0 ? 'À vista' : i + 1 + 'x'}</option>`).join('')}</select></div>
+      <div class="field" id="f-rep-wrap"><label>Repetir</label><select id="f-rep">${Array.from({ length: 24 }, (_, i) => `<option value="${i + 1}">${i === 0 ? 'Não repetir' : i + 1 + ' meses'}</option>`).join('')}</select></div></div>`}
+    <label class="switch" id="f-paid-wrap"><span id="f-paid-label">Já foi pago</span><input type="checkbox" id="f-paid" ${f.paid ? 'checked' : ''}></label>
+    <div class="field"><label>Observação</label><textarea id="f-notes" maxlength="500">${esc(f.notes || '')}</textarea></div>
+    ${editing && f.installment_total > 1 ? `<p class="small muted">Parcela ${f.installment_no} de ${f.installment_total}. A alteração vale só para esta parcela.</p>` : ''}
+    <div class="actions"><button class="btn block" id="f-save">Salvar</button>
+      ${editing ? '<button class="btn danger block" id="f-del">Excluir</button>' : ''}</div>`;
+
+  openSheet(editing ? 'Editar lançamento' : 'Novo lançamento', html, (sh) => {
+    const amt = $('#f-amount', sh);
+    bindAmount(amt);
+    const refresh = () => {
+      sh.querySelectorAll('#f-type button').forEach((b) => b.classList.toggle('on', b.dataset.t === f.type));
+      amt.className = 'amount-input ' + f.type;
+      const isT = f.type === 'transfer';
+      $('#f-cat-wrap', sh).classList.toggle('hidden', isT);
+      $('#f-to-wrap', sh).classList.toggle('hidden', !isT);
+      $('#f-src-label', sh).textContent = isT ? 'Da conta' : f.type === 'income' ? 'Recebido em' : 'Pago com';
+      const src = $('#f-src', sh);
+      src.innerHTML = sourceOptions();
+      if (![...src.options].some((o) => o.value === f.source)) f.source = src.options[0]?.value;
+      src.value = f.source;
+      if (isT) { const to = $('#f-to', sh); if (f.to_account_id) to.value = f.to_account_id; }
+      const isCard = f.source?.startsWith('card:');
+      $('#f-paid-wrap', sh).classList.toggle('hidden', isCard);
+      $('#f-paid-label', sh).textContent = f.type === 'income' ? 'Já foi recebido' : 'Já foi pago';
+      const inst = $('#f-inst-wrap', sh), rep = $('#f-rep-wrap', sh);
+      if (inst) {
+        inst.classList.toggle('hidden', !isCard || f.type !== 'expense');
+        if (!isCard || f.type !== 'expense') $('#f-inst', sh).value = '1';
+        rep.classList.toggle('hidden', Number($('#f-inst', sh).value) > 1);
+      }
+      if (!isT) {
+        $('#f-cats', sh).innerHTML = cats(f.type).map((c) => `<button type="button" data-id="${c.id}" class="${c.id === f.category_id ? 'on' : ''}">
+          <span>${esc(c.icon)}</span>${esc(c.name)}</button>`).join('') || '<span class="small muted">Crie categorias em Ajustes</span>';
+      }
+    };
+    sh.querySelectorAll('#f-type button').forEach((b) => b.addEventListener('click', () => {
+      if (f.type !== b.dataset.t) { f.type = b.dataset.t; f.category_id = null; }
+      refresh();
+    }));
+    $('#f-cats', sh).addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      f.category_id = b.dataset.id; refresh();
+    });
+    $('#f-src', sh).addEventListener('change', (e) => { f.source = e.target.value; refresh(); });
+    $('#f-to', sh).addEventListener('change', (e) => { f.to_account_id = e.target.value; });
+    $('#f-inst', sh)?.addEventListener('change', refresh);
+    const dateIn = $('#f-date', sh);
+    const syncPaid = () => { if (!editing) $('#f-paid', sh).checked = dateIn.value <= today(); };
+    dateIn.addEventListener('change', syncPaid);
+    sh.querySelectorAll('[data-q]').forEach((b) => b.addEventListener('click', () => {
+      const d = new Date(); d.setDate(d.getDate() + Number(b.dataset.q)); dateIn.value = C.todayStr(d); syncPaid();
+    }));
+    refresh();
+    if (!editing) setTimeout(() => amt.focus(), 250);
+
+    $('#f-save', sh).addEventListener('click', async () => {
+      try {
+        const amount = centsOf(amt);
+        if (amount <= 0) throw new Error('Informe o valor');
+        const date = dateIn.value;
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Informe a data');
+        const [kind, srcId] = (f.source || '').split(':');
+        const card = kind === 'card' ? byId('cards', srcId) : null;
+        if (!srcId) throw new Error('Escolha a conta');
+        const isT = f.type === 'transfer';
+        const toId = $('#f-to', sh).value;
+        if (isT && toId === srcId) throw new Error('Escolha contas diferentes');
+        const desc = $('#f-desc', sh).value.trim();
+        const fields = {
+          type: f.type, amount, date, notes: $('#f-notes', sh).value.trim() || null,
+          description: desc || (isT ? 'Transferência' : f.category_id ? catOf(f.category_id).name : ''),
+          category_id: isT ? null : f.category_id,
+          account_id: card ? null : srcId, card_id: card ? card.id : null, to_account_id: isT ? toId : null,
+          paid: card ? true : $('#f-paid', sh).checked,
+        };
+        if (editing) {
+          const upd = { ...existing, ...fields };
+          if (card && !(existing.installment_total > 1)) upd.invoice_month = C.invoiceMonthFor(card, date);
+          if (!card) upd.invoice_month = null;
+          await save('transactions', [upd]);
+          toast('Lançamento atualizado');
+        } else {
+          const installments = Number($('#f-inst', sh).value), repeatMonths = Number($('#f-rep', sh).value);
+          const rows = C.buildTransactions(fields, { installments, repeatMonths: installments > 1 ? 1 : repeatMonths, card, newId: uuid, today: today() });
+          await save('transactions', rows);
+          localStorage.setItem('financas.lastSource', f.source);
+          toast(rows.length > 1 ? `${rows.length} lançamentos criados` : 'Lançamento salvo');
+        }
+        closeSheet();
+      } catch (e) { toast(e.message); }
+    });
+
+    $('#f-del', sh)?.addEventListener('click', async () => {
+      const groupKey = existing.installment_group ? 'installment_group' : existing.recurrence_group ? 'recurrence_group' : null;
+      let rows = [existing];
+      if (groupKey) {
+        const others = live(S.transactions).filter((t) => t[groupKey] === existing[groupKey] && t.id !== existing.id && t.date >= existing.date);
+        if (others.length && confirm(`Excluir também ${others.length} ${groupKey === 'installment_group' ? 'parcela(s) seguinte(s)' : 'repetição(ões) seguinte(s)'}?\n\nOK = excluir todas · Cancelar = só esta`)) rows = rows.concat(others);
+        else if (!confirm('Excluir só este lançamento?')) return;
+      } else if (!confirm('Excluir este lançamento?')) return;
+      await softDelete('transactions', rows);
+      closeSheet(); toast(rows.length > 1 ? `${rows.length} lançamentos excluídos` : 'Lançamento excluído');
+    });
+  });
+}
+
+function payForm(cardId, ym, existing) {
+  const c = byId('cards', cardId);
+  const inv = C.invoiceSummary(c, ym, S.transactions);
+  const amount = existing ? existing.amount : inv.remaining;
+  openSheet(existing ? 'Pagamento de fatura' : `Pagar fatura ${monthLabel(ym)}`, `
+    <input class="amount-input expense" id="p-amount" inputmode="numeric" data-cents="${amount}" aria-label="Valor pago">
+    <p class="small muted" style="text-align:center;margin-top:-6px">${esc(c.name)} · total da fatura ${brl(inv.total)}</p>
+    <div class="field"><label>Pagar com a conta</label><select id="p-acc">${activeAccounts().map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Data do pagamento</label><input id="p-date" type="date" value="${existing?.date || today()}"></div>
+    <div class="actions"><button class="btn block" id="p-save">Confirmar pagamento</button>
+    ${existing ? '<button class="btn danger block" id="p-del">Excluir pagamento</button>' : ''}</div>`, (sh) => {
+    bindAmount($('#p-amount', sh));
+    const accSel = $('#p-acc', sh);
+    const pref = existing?.account_id || c.account_id;
+    if (pref && byId('accounts', pref)) accSel.value = pref;
+    $('#p-save', sh).addEventListener('click', async () => {
+      const amt = centsOf($('#p-amount', sh));
+      if (amt <= 0) return toast('Informe o valor');
+      if (!accSel.value) return toast('Crie uma conta primeiro');
+      await save('transactions', [{
+        ...(existing || { id: uuid() }), type: 'card_payment', amount: amt, card_id: c.id, invoice_month: ym,
+        account_id: accSel.value, date: $('#p-date', sh).value, paid: true, category_id: null,
+        description: `Fatura ${c.name} (${monthLabel(ym).split(' ')[0]})`,
+      }]);
+      closeSheet(); toast('Pagamento registrado');
+    });
+    $('#p-del', sh)?.addEventListener('click', async () => {
+      if (!confirm('Excluir este pagamento?')) return;
+      await softDelete('transactions', [existing]); closeSheet(); toast('Pagamento excluído');
+    });
+  });
+}
+
+function accountForm(acc) {
+  openSheet(acc ? 'Editar conta' : 'Nova conta', `
+    <div class="field"><label>Nome</label><input id="a-name" value="${esc(acc?.name || '')}" required maxlength="60" placeholder="Ex.: Nubank, Itaú, Carteira"></div>
+    <div class="field"><label>Tipo</label><select id="a-kind">
+      <option value="corrente">Conta corrente</option><option value="poupanca">Poupança</option><option value="dinheiro">Dinheiro</option><option value="outra">Outra</option></select></div>
+    <div class="field"><label>Saldo inicial</label><input id="a-bal" inputmode="numeric" data-cents="${Math.abs(acc?.initial_balance || 0)}">
+      <label class="switch"><span class="small">Saldo inicial negativo</span><input type="checkbox" id="a-neg" ${(acc?.initial_balance || 0) < 0 ? 'checked' : ''}></label></div>
+    ${acc ? `<label class="switch"><span>Arquivada (some das listas)</span><input type="checkbox" id="a-arch" ${acc.archived ? 'checked' : ''}></label>` : ''}
+    <div class="actions"><button class="btn block" id="a-save">Salvar</button>${acc ? '<button class="btn danger block" id="a-del">Excluir conta</button>' : ''}</div>`, (sh) => {
+    $('#a-kind', sh).value = acc?.kind || 'corrente';
+    bindAmount($('#a-bal', sh));
+    $('#a-save', sh).addEventListener('click', async () => {
+      const name = $('#a-name', sh).value.trim();
+      if (!name) return toast('Informe o nome');
+      const bal = centsOf($('#a-bal', sh)) * ($('#a-neg', sh).checked ? -1 : 1);
+      await save('accounts', [{ ...(acc || { id: uuid() }), name, kind: $('#a-kind', sh).value, initial_balance: bal, archived: $('#a-arch', sh)?.checked || false }]);
+      closeSheet(); toast('Conta salva');
+    });
+    $('#a-del', sh)?.addEventListener('click', async () => {
+      const used = live(S.transactions).some((t) => t.account_id === acc.id || t.to_account_id === acc.id);
+      if (used) return toast('Esta conta tem lançamentos. Arquive em vez de excluir.');
+      if (!confirm('Excluir esta conta?')) return;
+      await softDelete('accounts', [acc]); closeSheet(); toast('Conta excluída');
+    });
+  });
+}
+
+function cardForm(card) {
+  openSheet(card ? 'Editar cartão' : 'Novo cartão', `
+    <div class="field"><label>Nome</label><input id="c-name" value="${esc(card?.name || '')}" maxlength="60" placeholder="Ex.: Nubank, Inter"></div>
+    <div class="field"><label>Limite</label><input id="c-limit" inputmode="numeric" data-cents="${card?.credit_limit || 0}"></div>
+    <div class="grid2"><div class="field"><label>Dia de fechamento</label><input id="c-close" type="number" min="1" max="31" inputmode="numeric" value="${card?.closing_day || ''}"></div>
+      <div class="field"><label>Dia de vencimento</label><input id="c-due" type="number" min="1" max="31" inputmode="numeric" value="${card?.due_day || ''}"></div></div>
+    <p class="small muted" style="margin-top:-6px">Compras a partir do dia de fechamento entram na fatura seguinte.</p>
+    <div class="field"><label>Conta que paga a fatura</label><select id="c-acc">${activeAccounts().map((a) => `<option value="${a.id}">${esc(a.name)}</option>`).join('')}</select></div>
+    <div class="field"><label>Cor</label><input id="c-color" type="color" value="${card?.color || '#6b5bd6'}" style="height:44px;padding:4px"></div>
+    ${card ? `<label class="switch"><span>Arquivado</span><input type="checkbox" id="c-arch" ${card.archived ? 'checked' : ''}></label>` : ''}
+    <div class="actions"><button class="btn block" id="c-save">Salvar</button>${card ? '<button class="btn danger block" id="c-del">Excluir cartão</button>' : ''}</div>`, (sh) => {
+    bindAmount($('#c-limit', sh));
+    if (card?.account_id) $('#c-acc', sh).value = card.account_id;
+    $('#c-save', sh).addEventListener('click', async () => {
+      const name = $('#c-name', sh).value.trim();
+      const cl = Number($('#c-close', sh).value), du = Number($('#c-due', sh).value);
+      if (!name) return toast('Informe o nome');
+      if (!(cl >= 1 && cl <= 31 && du >= 1 && du <= 31)) return toast('Dias devem ser de 1 a 31');
+      const upd = { ...(card || { id: uuid() }), name, credit_limit: centsOf($('#c-limit', sh)), closing_day: cl, due_day: du,
+        account_id: $('#c-acc', sh).value || null, color: $('#c-color', sh).value, archived: $('#c-arch', sh)?.checked || false };
+      const rows = [];
+      // Se o fechamento mudou, reposiciona compras à vista ainda não pagas nas faturas certas.
+      if (card && card.closing_day !== cl) {
+        for (const t of live(S.transactions)) {
+          if (t.card_id !== card.id || t.type === 'card_payment' || t.installment_total > 1) continue;
+          const nm = C.invoiceMonthFor(upd, t.date);
+          if (nm !== t.invoice_month && C.invoiceSummary(card, t.invoice_month, S.transactions).status !== 'paga') rows.push({ ...t, invoice_month: nm });
+        }
+      }
+      await save('cards', [upd]);
+      if (rows.length) await save('transactions', rows);
+      closeSheet(); toast('Cartão salvo');
+    });
+    $('#c-del', sh)?.addEventListener('click', async () => {
+      if (live(S.transactions).some((t) => t.card_id === card.id)) return toast('Este cartão tem lançamentos. Arquive em vez de excluir.');
+      if (!confirm('Excluir este cartão?')) return;
+      await softDelete('cards', [card]); closeSheet(); toast('Cartão excluído');
+    });
+  });
+}
+
+function categoryForm(cat) {
+  openSheet(cat ? 'Editar categoria' : 'Nova categoria', `
+    <div class="seg" id="k-type"><button type="button" data-t="expense">Despesa</button><button type="button" data-t="income">Receita</button></div>
+    <div class="grid2"><div class="field"><label>Ícone (emoji)</label><input id="k-icon" value="${esc(cat?.icon || '🏷️')}" maxlength="4" style="text-align:center;font-size:22px"></div>
+    <div class="field"><label>Cor</label><input id="k-color" type="color" value="${cat?.color || '#0f766e'}" style="height:48px;padding:4px"></div></div>
+    <div class="field"><label>Nome</label><input id="k-name" value="${esc(cat?.name || '')}" maxlength="40"></div>
+    <div class="actions"><button class="btn block" id="k-save">Salvar</button>${cat ? '<button class="btn danger block" id="k-del">Excluir categoria</button>' : ''}</div>`, (sh) => {
+    let type = cat?.type || 'expense';
+    const seg = () => sh.querySelectorAll('#k-type button').forEach((b) => b.classList.toggle('on', b.dataset.t === type));
+    sh.querySelectorAll('#k-type button').forEach((b) => b.addEventListener('click', () => { type = b.dataset.t; seg(); }));
+    seg();
+    $('#k-save', sh).addEventListener('click', async () => {
+      const name = $('#k-name', sh).value.trim();
+      if (!name) return toast('Informe o nome');
+      await save('categories', [{ ...(cat || { id: uuid(), parent_id: null }), name, type, icon: $('#k-icon', sh).value.trim() || '🏷️', color: $('#k-color', sh).value }]);
+      closeSheet(); toast('Categoria salva');
+    });
+    $('#k-del', sh)?.addEventListener('click', async () => {
+      if (!confirm('Excluir esta categoria? Os lançamentos dela continuam, mas ficam sem categoria nos relatórios.')) return;
+      await softDelete('categories', [cat]); closeSheet(); toast('Categoria excluída');
+    });
+  });
+}
+
+// ---------- arquivos ----------
+async function shareOrDownload(filename, content, mime) {
+  const blob = new Blob([content], { type: mime });
+  const file = new File([blob], filename, { type: mime });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: filename }); return; } catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function importBackup(file) {
+  const data = JSON.parse(await file.text());
+  if (data?.app !== 'financas') throw new Error('Arquivo não é um backup do Finanças');
+  let n = 0;
+  for (const t of DB.TABLES) {
+    const local = new Map(S[t].map((r) => [r.id, r]));
+    const rows = (data[t] || []).filter((r) => r.id && (!local.has(r.id) || (r.updated_at || '') > (local.get(r.id).updated_at || '')));
+    if (rows.length) {
+      const marked = rows.map((r) => ({ ...r, _dirty: 1 }));
+      await DB.putMany(t, marked); n += rows.length;
+    }
+  }
+  await loadAll(); scheduleSync(); render();
+  return n;
+}
+
+// ---------- ações (cliques) ----------
+const actions = {
+  'close-sheet': closeSheet,
+  go: (d) => { location.hash = d.href; },
+  month: (d) => { ui.month = C.addMonthsYm(ui.month, Number(d.d)); render(); },
+  'tx-filter': (d) => { ui.txFilter = d.k; render(); },
+  'report-type': (d) => { ui.reportType = d.k; render(); },
+  'cat-drill': (d) => { ui.search = d.id ? catOf(d.id).name : ''; ui.txFilter = ui.reportType; location.hash = '#/lancamentos'; },
+  'edit-tx': (d) => { const t = byId('transactions', d.id); if (t) txForm(t); },
+  'mark-paid': async (d, el, e) => { e.stopPropagation(); const t = byId('transactions', d.id); await save('transactions', [{ ...t, paid: true }]); toast('Marcado como pago'); },
+  'new-account': () => accountForm(),
+  'edit-account': (d) => accountForm(byId('accounts', d.id)),
+  'new-card': () => { if (!activeAccounts().length) return toast('Crie uma conta antes'); cardForm(); },
+  'edit-card': (d, el, e) => { e.stopPropagation(); cardForm(byId('cards', d.id)); },
+  'pay-invoice': (d) => payForm(d.card, d.ym),
+  'new-category': () => categoryForm(),
+  'edit-category': (d) => categoryForm(byId('categories', d.id)),
+  'export-csv': (d) => {
+    const rows = d.scope === 'month' ? S.transactions.filter((t) => C.monthOf(t.date) === ui.month) : S.transactions;
+    const csv = '﻿' + C.toCSV(rows, { card: cardName, account: accName, category: (id) => (id ? catOf(id).name : '') });
+    shareOrDownload(`financas-${d.scope === 'month' ? ui.month : 'completo'}.csv`, csv, 'text/csv;charset=utf-8');
+  },
+  'export-json': () => {
+    const data = { app: 'financas', version: VERSION, exported_at: nowIso() };
+    for (const t of DB.TABLES) data[t] = S[t].map(({ _dirty, ...r }) => r);
+    shareOrDownload(`financas-backup-${today()}.json`, JSON.stringify(data, null, 1), 'application/json');
+  },
+  'sync-now': () => runSync({ manual: true }).then(render),
+  logout: () => { if (confirm('Sair da nuvem? Os dados continuam neste aparelho.')) { Sync.signOut(); updateDot(); render(); } },
+  'reset-cfg': () => { Sync.setConfig(null); render(); },
+  'start-local': async () => { await seedDefaults(); localStorage.setItem('financas.onboarded', '1'); location.hash = '#/inicio'; render(); },
+  'start-cloud': () => { location.hash = '#/ajustes'; },
+};
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-action]');
+  if (!el) return;
+  const fn = actions[el.dataset.action];
+  if (fn) { e.preventDefault(); fn(el.dataset, el, e); }
+});
+
+document.addEventListener('input', (e) => {
+  if (e.target.id === 'tx-search') { ui.search = e.target.value; render(); }
+});
+
+document.addEventListener('change', async (e) => {
+  if (e.target.id === 'import-file' && e.target.files[0]) {
+    try { toast(`${await importBackup(e.target.files[0])} registros importados`); } catch (err) { toast(err.message); }
+    e.target.value = '';
+  }
+});
+
+document.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  try {
+    if (e.target.id === 'cfg-form') {
+      const url = String(fd.get('url')).trim();
+      if (!/^https:\/\//.test(url)) throw new Error('A URL deve começar com https://');
+      Sync.setConfig({ url, key: String(fd.get('key')) });
+      render();
+    } else if (e.target.id === 'login-form') {
+      const btn = e.target.querySelector('button'); btn.disabled = true; btn.textContent = 'Entrando…';
+      await Sync.signIn(String(fd.get('email')).trim(), String(fd.get('password')));
+      await Sync.markAllDirty(); // envia o que já existia neste aparelho
+      await loadAll();
+      await runSync({ manual: true });
+      if (!onboarded()) { await seedDefaults(); localStorage.setItem('financas.onboarded', '1'); }
+      location.hash = '#/inicio'; render();
+    }
+  } catch (err) {
+    toast(err.message.includes('Invalid login') ? 'E-mail ou senha incorretos' : err.message);
+    render();
+  }
+});
+
+$('#btn-add').addEventListener('click', () => (onboarded() ? txForm() : toast('Toque em Começar primeiro')));
+$('#btn-settings').addEventListener('click', () => { location.hash = '#/ajustes'; });
+$('#sheet-backdrop').addEventListener('click', closeSheet);
+window.addEventListener('hashchange', () => { closeSheet(); render(); });
+window.addEventListener('online', () => runSync());
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') runSync(); });
+
+// ---------- início ----------
+(async function init() {
+  try {
+    if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
+    await loadAll();
+    render(); updateDot();
+    runSync();
+    setInterval(() => runSync(), 5 * 60 * 1000);
+  } catch (e) {
+    $('#view').innerHTML = `<div class="empty">Erro ao abrir o banco local: ${esc(e.message)}</div>`;
+  }
+  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
+
+// Exposto para testes automatizados
+window.__financas = { S, C };
