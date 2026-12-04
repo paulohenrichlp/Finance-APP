@@ -70,6 +70,9 @@ create table if not exists public.transactions (
   synced_at timestamptz not null default clock_timestamp()
 );
 
+-- Cor do ícone da conta (v1.0.4)
+alter table public.accounts add column if not exists color text;
+
 -- Objetivos (v1.0.3)
 create table if not exists public.goals (
   id uuid primary key,

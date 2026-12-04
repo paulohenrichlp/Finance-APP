@@ -201,6 +201,42 @@ export function accountBalance(account, transactions) {
   return transactions.reduce((s, tx) => s + effectOnAccount(tx, account.id), account.initial_balance || 0);
 }
 
+/** Último dia de um mês 'YYYY-MM'. */
+export function monthEnd(ym) {
+  const [y, m] = ym.split('-').map(Number);
+  return ymd(y, m, daysInMonth(y, m));
+}
+
+/** Fatura (invoice_month) do cartão que VENCE no mês ym, ou null. */
+export function invoiceDueIn(card, ym) {
+  for (const inv of [ym, addMonthsYm(ym, -1)]) if (monthOf(dueDate(card, inv)) === ym) return inv;
+  return null;
+}
+
+/**
+ * Saldo atual (só o que já foi pago/recebido) e saldo previsto até endDate:
+ * + receitas pendentes − despesas pendentes (fora do cartão, com data até endDate, atrasadas incluídas)
+ * − o que falta pagar das faturas que vencem até endDate (atrasadas incluídas).
+ * Transferências pendentes entre contas não mudam o total.
+ */
+export function projectedBalance({ accounts, cards, transactions, endDate, today = todayStr() }) {
+  const current = accounts.reduce((s, a) => s + accountBalance(a, transactions), 0);
+  let toReceive = 0, toPay = 0, invoices = 0;
+  for (const tx of transactions) {
+    if (!alive(tx) || tx.paid || tx.card_id || tx.date > endDate) continue;
+    if (tx.type === 'income') toReceive += tx.amount;
+    else if (tx.type === 'expense') toPay += tx.amount;
+  }
+  for (const card of cards) {
+    const months = new Set(transactions.filter((t) => alive(t) && t.card_id === card.id && t.invoice_month).map((t) => t.invoice_month));
+    for (const ym of months) {
+      if (dueDate(card, ym) > endDate) continue;
+      invoices += invoiceSummary(card, ym, transactions, today).remaining;
+    }
+  }
+  return { current, toReceive, toPay, invoices, predicted: current + toReceive - toPay - invoices };
+}
+
 // ---------- Relatórios ----------
 // Transferências e pagamentos de fatura NÃO contam como receita/despesa (a despesa já foi contada na compra).
 

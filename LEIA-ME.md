@@ -55,7 +55,10 @@ O ponto ao lado da engrenagem mostra a sincronização: verde = em dia, amarelo 
 - **Transferência** move dinheiro entre contas e não conta como receita nem despesa.
 - **Pendentes**: lançamentos com data futura (ou desmarcados em "Já foi pago") não entram no saldo até você tocar em **Paguei**.
 - **Objetivos**: cada objetivo tem uma meta de valor e, se quiser, um prazo (o app mostra quanto guardar por mês). Ao **Guardar**, escolha de onde vem o dinheiro: **de fora** só soma no objetivo; **de uma conta** também lança uma despesa nela (categoria "Objetivos"), que entra nos relatórios. **Retirar** funciona igual: para fora das contas, ou de volta para uma conta como receita. Excluir esse lançamento na aba Lançamentos tira o valor do objetivo.
-- **Olho** (ao lado de "Saldo em contas"): esconde todos os valores do app. O app reabre do jeito que você deixou.
+- **Olho** (ao lado de "Saldo atual"): esconde todos os valores do app. O app reabre do jeito que você deixou.
+- **Início**: o topo mostra o mês; as setas ‹ › trocam o mês e tocar no nome volta para o mês atual. O **Saldo atual** só muda com lançamentos já pagos/recebidos. O **Previsto no fim do mês** desconta as contas pendentes e as faturas que vencem até o fim do mês exibido (atrasadas incluídas) e soma o que falta receber. A ordem dos painéis se muda em Ajustes ⚙️.
+- **Contas**: tocar numa conta no Início abre os lançamentos dela no mês; o botão **Editar** fica lá dentro (nome, tipo, saldo inicial e cor do ícone). Contas novas se criam em Ajustes ⚙️.
+- **Estorno no cartão**: na tela da fatura, toque em **Lançar estorno** (ou, no +, escolha Receita e um cartão "(estorno)"). Ele reduz a fatura e as despesas do mês.
 - **Exclusão** é sempre lógica (fica marcada e é sincronizada).
 - **Sincronização**: o iPhone é a fonte primária. Quando o mesmo registro é alterado em dois lugares, vale a alteração mais recente.
 
@@ -63,13 +66,13 @@ O ponto ao lado da engrenagem mostra a sincronização: verde = em dia, amarelo 
 
 Depois de mudar arquivos, aumente a versão em `js/app.js` (`const VERSION`) e em `sw.js` (`const CACHE = 'financas-v…'`) e publique de novo. No iPhone, feche e abra o app (às vezes duas vezes) para ele pegar a versão nova.
 
-Quando uma versão mudar o banco (como a 1.0.3, que criou os Objetivos), rode de novo o `supabase/schema.sql` inteiro no **SQL Editor** do Supabase. Ele não apaga dados. Até fazer isso, o app funciona normalmente, mas o que for novo fica só no aparelho, e o ponto de sincronização fica amarelo.
+Quando uma versão mudar o banco (como a 1.0.3, que criou os Objetivos, e a 1.0.4, que criou a cor das contas), rode de novo o `supabase/schema.sql` inteiro no **SQL Editor** do Supabase. Ele não apaga dados. Até fazer isso, o app funciona normalmente, mas o que for novo fica só no aparelho, e o ponto de sincronização fica amarelo.
 
 ## Testes (para desenvolvimento)
 
 ```bash
-node --test tests/core.test.mjs                 # regras de negócio (21 testes)
-node tests/e2e/mock.mjs . &                      # Supabase simulado + app em http://localhost:5600/app/ (--sem-objetivos: sem as tabelas novas)
+node --test tests/core.test.mjs                 # regras de negócio (23 testes)
+node tests/e2e/mock.mjs . &                      # Supabase simulado + app em http://localhost:5600/app/ (--sem-objetivos --sem-cor: Supabase desatualizado)
 node tests/e2e/run.mjs                           # fluxo completo no navegador (precisa do Playwright)
 ```
 

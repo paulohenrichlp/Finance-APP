@@ -4,6 +4,8 @@ const ROOT = process.argv[2]; const PORT = 5600;
 const db = { accounts: new Map(), categories: new Map(), cards: new Map(), transactions: new Map(), goals: new Map(), goal_entries: new Map() };
 // "--sem-objetivos" simula um Supabase em que o schema.sql novo ainda não foi rodado
 if (process.argv.includes('--sem-objetivos')) { delete db.goals; delete db.goal_entries; }
+// "--sem-cor" simula Supabase sem a coluna accounts.color (v1.0.4); o PostgREST recusa chave desconhecida
+const SEM_COR = process.argv.includes('--sem-cor');
 const UID = 'user-1'; let clock = 0;
 const stamp = () => new Date(Date.UTC(2026, 0, 1) + (++clock) * 1000).toISOString();
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
@@ -28,6 +30,8 @@ http.createServer(async (req, res) => {
     if (req.headers.authorization !== 'Bearer tok') return json(401, { message: 'jwt' });
     const t = db[m[1]];
     if (req.method === 'POST') {
+      if (SEM_COR && m[1] === 'accounts' && JSON.parse(body).some((r) => 'color' in r))
+        return json(400, { code: 'PGRST204', message: "Could not find the 'color' column of 'accounts' in the schema cache" });
       for (const row of JSON.parse(body)) {
         const old = t.get(row.id);
         if (old && row.updated_at < old.updated_at) continue;

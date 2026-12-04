@@ -58,6 +58,36 @@ test('fatura: fechamento no dia 31 em fevereiro usa o último dia do mês', () =
   assert.equal(C.invoiceMonthFor(c, '2027-02-28'), '2027-03');
 });
 
+test('fatura que vence no mês e fim do mês', () => {
+  assert.equal(C.monthEnd('2027-02'), '2027-02-28');
+  assert.equal(C.invoiceDueIn(card, '2026-12'), '2026-12');      // fecha 5, vence 12: mesmo mês
+  assert.equal(C.invoiceDueIn(cardLate, '2026-12'), '2026-11');  // fecha 28, vence 7: mês seguinte
+});
+
+test('saldo previsto: atual fixo; previsto desconta pendentes e faturas até a data', () => {
+  const acc = { id: 'a1', initial_balance: 100000 };
+  const c6 = { id: 'k6', closing_day: 14, due_day: 20 };
+  const txs = [
+    { id: 't1', type: 'income', amount: 50000, date: '2026-12-01', account_id: 'a1', paid: true },
+    { id: 't2', type: 'expense', amount: 20000, date: '2026-12-10', account_id: 'a1', paid: false },   // a pagar em dez
+    { id: 't3', type: 'income', amount: 30000, date: '2026-12-15', account_id: 'a1', paid: false },    // a receber em dez
+    { id: 't4', type: 'expense', amount: 99000, date: '2027-01-10', account_id: 'a1', paid: false },   // só em jan
+    { id: 't5', type: 'expense', amount: 5000, date: '2026-11-20', account_id: 'a1', paid: false },    // atrasada
+    { id: 't6', type: 'expense', amount: 40000, date: '2026-12-02', card_id: 'k6', invoice_month: '2026-12', paid: true }, // vence 20/12
+    { id: 't7', type: 'income', amount: 10000, date: '2026-12-03', card_id: 'k6', invoice_month: '2026-12', paid: true },  // estorno
+    { id: 't8', type: 'expense', amount: 70000, date: '2026-12-20', card_id: 'k6', invoice_month: '2027-01', paid: true }, // vence 20/01
+    { id: 't9', type: 'card_payment', amount: 10000, date: '2026-12-04', card_id: 'k6', invoice_month: '2026-12', account_id: 'a1', paid: true },
+    { id: 'tx', type: 'expense', amount: 1, date: '2026-12-11', account_id: 'a1', paid: false, deleted_at: 'x' },
+  ];
+  const dez = C.projectedBalance({ accounts: [acc], cards: [c6], transactions: txs, endDate: '2026-12-31', today: '2026-12-04' });
+  assert.equal(dez.current, 140000);                 // 1000 + 500 − 100 do pagamento parcial da fatura
+  assert.deepEqual([dez.toReceive, dez.toPay, dez.invoices], [30000, 25000, 20000]); // fatura: 400 − 100 estorno − 100 pago
+  assert.equal(dez.predicted, 125000);
+  const jan = C.projectedBalance({ accounts: [acc], cards: [c6], transactions: txs, endDate: '2027-01-31', today: '2026-12-04' });
+  assert.equal(jan.current, 140000, 'saldo atual não depende do mês');
+  assert.equal(jan.predicted, 125000 - 99000 - 70000);
+});
+
 test('objetivo: aporte de fora não cria lançamento; aporte de conta vira despesa e conta no mês', () => {
   const g = { id: 'g1', name: 'Viagem', target_amount: 1000000 };
   const fora = C.buildGoalEntry(g, { kind: 'deposit', amount: 200000, date: '2026-12-01' }, { newId, today: '2026-12-01' });

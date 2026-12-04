@@ -21,7 +21,7 @@ await page.goto('http://localhost:5600/app/');
 await page.waitForSelector('text=Bem-vindo');
 await shot('01-boasvindas');
 await page.click('text=Começar');
-await page.waitForSelector('text=Saldo em contas');
+await page.waitForSelector('text=Saldo atual');
 
 // 1) despesa simples na conta
 await page.click('#btn-add');
@@ -95,7 +95,7 @@ s = await S();
 console.log('vivos com parcelas:', s.transactions.filter(t => t.installment_total === 3 && !t.deleted_at).length);
 
 // 8) persistência após recarregar
-await page.goto('http://localhost:5600/app/#/inicio'); await page.reload(); await page.waitForSelector('text=Saldo em contas');
+await page.goto('http://localhost:5600/app/#/inicio'); await page.reload(); await page.waitForSelector('text=Saldo atual');
 console.log('após reload, saldo:', await page.locator('.big').textContent());
 
 // 9) nuvem (servidor simulado)
@@ -163,12 +163,12 @@ await go('#/inicio'); const visivel = await bigText();
 await page.click('.eye-btn'); await page.waitForTimeout(150);
 assert.equal(await bigText(), 'R$ ••••');
 assert.equal(await page.locator('main').innerText().then((t) => /\d,\d\d/.test(t)), false, 'nenhum valor visível no início');
-await page.reload(); await page.waitForSelector('text=Saldo em contas');
+await page.reload(); await page.waitForSelector('text=Saldo atual');
 assert.equal(await bigText(), 'R$ ••••', 'continua oculto ao reabrir');
 await go('#/lancamentos'); assert.equal(await page.locator('main').innerText().then((t) => /\d,\d\d/.test(t)), false, 'lançamentos ocultos');
 await page.click('#btn-add'); await typeAmount('#f-amount', '4590');
 assert.equal(await page.inputValue('#f-amount'), 'R$ 45,90', 'campo de digitação continua visível');
-await go('#/inicio'); await page.click('.eye-btn'); await page.reload(); await page.waitForSelector('text=Saldo em contas');
+await go('#/inicio'); await page.click('.eye-btn'); await page.reload(); await page.waitForSelector('text=Saldo atual');
 assert.equal(await bigText(), visivel, 'volta visível e continua visível ao reabrir');
 await shot('09-olho');
 
@@ -225,6 +225,74 @@ if (semObjetivos) {
   assert.equal(remote.goals.length, 1); assert.equal(remote.goal_entries.length, 3);
   assert.ok(dot.includes('ok'), 'tudo sincronizado');
   console.log('objetivos: ok', { metas: remote.goals.length, movimentos: remote.goal_entries.length });
+}
+// 13) v1.0.4: mês no topo, saldo previsto, tela da conta, cor, estorno, ordem dos painéis
+await go('#/inicio');
+const curLabel = await page.locator('#title .m').textContent();
+assert.ok(/\d{4}/.test(curLabel), 'topo mostra o mês: ' + curLabel);
+assert.equal(await page.locator('main [data-action=new-account]').count(), 0, 'sem "+ Conta" no Início');
+await page.click('#title [data-action=month][data-d="1"]'); await page.waitForTimeout(150);
+const nextLabel = await page.locator('#title .m').textContent();
+assert.notEqual(nextLabel, curLabel);
+assert.ok((await page.locator('.stat[data-k=income]').textContent()).toLowerCase().includes(nextLabel.split(' ')[0].toLowerCase()), 'receitas do mês escolhido');
+await page.click('#title .m'); await page.waitForTimeout(150);
+assert.equal(await page.locator('#title .m').textContent(), curLabel, 'tocar no mês volta para o atual');
+// saldo atual e previsto batem com a regra
+const exp = await page.evaluate(() => {
+  const { S, C } = window.__financas; const live = (a) => a.filter((r) => !r.deleted_at);
+  const p = C.projectedBalance({ accounts: live(S.accounts).filter((a) => !a.archived), cards: live(S.cards).filter((c) => !c.archived),
+    transactions: live(S.transactions), endDate: C.monthEnd(C.monthOf(C.todayStr())), today: C.todayStr() });
+  return { atual: C.formatBRL(p.current), previsto: C.formatBRL(p.predicted) };
+});
+assert.equal(await page.locator('#saldo-atual').textContent(), exp.atual);
+assert.equal(await page.locator('#saldo-previsto').textContent(), exp.previsto);
+// tocar na conta abre os lançamentos dela; editar fica dentro
+await page.click('main li:has-text("Conta corrente")'); await page.waitForTimeout(200);
+assert.ok((await page.evaluate(() => location.hash)).startsWith('#/conta/'), 'abre a tela da conta');
+assert.equal(await page.locator('#sheet').isHidden(), true, 'não abre edição direto');
+assert.ok(await page.locator('#acc-groups li').count() > 0, 'lista os lançamentos da conta');
+const accId = (await page.evaluate(() => location.hash)).split('/')[2];
+await page.click('#btn-add'); assert.equal((await formState()).src, 'acc:' + accId, '+ na conta já vem com a conta');
+await go('#/conta/' + accId);
+await page.click('main [data-action=edit-account]'); await page.waitForSelector('#a-color');
+await page.locator('#a-color').evaluate((el) => { el.value = '#ff0000'; });
+await page.click('#a-save'); await page.waitForTimeout(300);
+assert.equal((await S()).accounts.find((a) => a.id === accId).color, '#ff0000');
+await go('#/inicio');
+assert.ok((await page.locator('main li:has-text("Conta corrente") .ico').getAttribute('style')).includes('#ff000033'), 'ícone com a cor');
+await shot('12-inicio-v104');
+// estorno pela fatura
+const nuCard = (await S()).cards[0];
+const invYm = await page.evaluate((c) => window.__financas.C.invoiceMonthFor(c, window.__financas.C.todayStr()), nuCard);
+const totalAntes = await page.evaluate(([c, y]) => window.__financas.C.invoiceSummary(c, y, window.__financas.S.transactions).total, [nuCard, invYm]);
+await go(`#/fatura/${nuCard.id}/${invYm}`); await page.click('[data-action=new-refund]');
+fs = await formState(); assert.equal(fs.type, 'income'); assert.equal(fs.src, 'card:' + nuCard.id);
+assert.equal(await page.locator('#f-src-label').textContent(), 'Estorno no cartão');
+await typeAmount('#f-amount', '5000'); await page.fill('#f-desc', 'Estorno teste'); await page.click('#f-save');
+await page.waitForFunction(() => window.__financas.S.transactions.some((t) => t.description === 'Estorno teste'));
+const totalDepois = await page.evaluate(([c, y]) => window.__financas.C.invoiceSummary(c, y, window.__financas.S.transactions).total, [nuCard, invYm]);
+assert.equal(totalAntes - totalDepois, 5000, 'estorno reduz a fatura');
+assert.equal(await page.locator('main li:has-text("Estorno teste") .badge').first().textContent(), 'estorno');
+await go('#/lancamentos'); await page.click('#btn-add'); await page.click('#f-type button[data-t=income]');
+assert.ok((await page.locator('#f-src').innerText()).includes('(estorno)'), 'receita oferece estorno no cartão');
+// ordem dos painéis
+const firstPanel = () => page.locator('main > .card:nth-of-type(2) h2').first().textContent();
+await go('#/inicio'); assert.ok((await firstPanel()).startsWith('Contas'));
+await go('#/ajustes'); await page.click('[data-panel=contas] [data-d="1"]'); await page.waitForTimeout(150);
+await go('#/inicio'); assert.ok((await firstPanel()).startsWith('Objetivos'), 'Contas desceu um lugar');
+await page.reload(); await page.waitForSelector('text=Saldo atual');
+assert.ok((await firstPanel()).startsWith('Objetivos'), 'ordem fica salva');
+// sincronização da cor
+await page.click('#btn-settings'); await page.click('text=Sincronizar agora'); await page.waitForTimeout(800);
+const db1 = await (await fetch('http://localhost:5600/__db')).json();
+const dot1 = await page.locator('#sync-dot').getAttribute('class');
+assert.ok(!dot1.includes('err'), 'sincronização sem erro');
+const remoteAcc = db1.accounts.find((a) => a.id === accId);
+if ('color' in remoteAcc) { assert.equal(remoteAcc.color, '#ff0000'); console.log('v1.0.4: ok (cor sincronizada)'); }
+else {
+  assert.equal((await S()).accounts.find((a) => a.id === accId).color, '#ff0000', 'cor continua no aparelho');
+  assert.ok(dot1.includes('pending'), 'fica pendente até rodar o SQL');
+  console.log('v1.0.4: ok (Supabase sem coluna de cor)', { dot: dot1 });
 }
 console.log('ERROS:', errors);
 await browser.close();

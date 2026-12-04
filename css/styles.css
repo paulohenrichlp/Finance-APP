@@ -13,15 +13,25 @@
 html, body { margin: 0; background: var(--bg); color: var(--text);
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
 body { padding-top: calc(52px + var(--safe-top)); padding-bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 16px);
-  overscroll-behavior-y: none; }
+  overscroll-behavior-y: none; min-height: 100vh; min-height: 100dvh; } /* página nunca menor que a tela: barras fixas não "sobem" */
 button, input, select, textarea { font: inherit; color: inherit; }
 input, select, textarea { font-size: 16px; } /* evita zoom automático no iPhone */
 
 .topbar { position: fixed; inset: 0 0 auto 0; z-index: 10; height: calc(52px + var(--safe-top));
   padding: var(--safe-top) 16px 0; display: flex; align-items: center; justify-content: space-between;
-  background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-  border-bottom: 1px solid var(--line); }
-.topbar h1 { font-size: 20px; margin: 0; }
+  border-bottom: 1px solid var(--line); isolation: isolate; }
+/* O desfoque fica numa camada atrás: no iPhone, texto dentro de um elemento com backdrop-filter sai borrado. */
+.topbar::before { content: ''; position: absolute; inset: 0; z-index: -1;
+  background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px); }
+.topbar h1 { font-size: 20px; margin: 0; -webkit-font-smoothing: antialiased; }
+.topbar h1.has-month { font-size: 18px; }
+.top-month { display: inline-flex; align-items: center; gap: 2px; margin-left: -8px; }
+.top-month button { border: 0; background: none; font: inherit; font-weight: 700; color: var(--text); padding: 6px 8px; border-radius: 8px; cursor: pointer; }
+.top-month button[data-action=month] { font-size: 24px; line-height: 1; color: var(--accent); padding: 2px 10px 6px; }
+.top-month button:active { background: var(--line); }
+.top-month .m.other { color: var(--accent); }
+.forecast { margin-top: 8px; padding: 8px 10px; border-radius: 10px; background: var(--bg); }
+.list li > .ico + .grow { min-width: 0; }
 .topbar-actions { display: flex; align-items: center; gap: 8px; }
 .icon-btn { background: none; border: 0; font-size: 22px; padding: 6px; cursor: pointer; }
 .sync-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--line); }

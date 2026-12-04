@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -131,9 +131,9 @@ async function runSync({ manual = false } = {}) {
     updateDot();
     if (r?.pulled) render();
     // tabela nova ausente no Supabase só importa se há algo dela esperando para subir
-    const blocked = r?.missing?.some((t) => S[t].some((x) => x._dirty));
+    const blocked = r?.missing?.some((t) => (S[t.replace(/\.cols$/, '')] || []).some((x) => x._dirty));
     if (manual) toast(r.offline ? 'Sem internet: os dados ficam salvos aqui' : r.skipped ? 'Nuvem não configurada'
-      : blocked ? 'Objetivos ainda não sincronizam: rode o schema.sql novo no Supabase'
+      : blocked ? 'Algumas novidades ainda não sincronizam: rode o schema.sql novo no Supabase'
       : `Sincronizado (${r.pushed} enviados, ${r.pulled} recebidos)`);
     return r;
   } catch (e) {
@@ -153,9 +153,24 @@ function openSheet(title, html, mount) {
   mount?.(sh);
 }
 function closeSheet() {
+  const wasOpen = !$('#sheet').hidden;
+  document.activeElement?.blur?.(); // fecha o teclado antes de esconder a folha
   $('#sheet').hidden = true; $('#sheet-backdrop').hidden = true; $('#sheet').innerHTML = '';
   document.body.style.overflow = '';
+  if (wasOpen) settleViewport();
 }
+// iPhone (app instalado): depois que o teclado fecha, a tela às vezes fica deslocada e a barra de baixo
+// "sobe". Rolar de novo para uma posição válida faz o Safari reposicionar as barras fixas.
+function settleViewport() {
+  setTimeout(() => {
+    const y = window.scrollY, max = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+    window.scrollTo(0, Math.min(y, max) + 1); window.scrollTo(0, Math.min(y, max));
+  }, 80);
+}
+document.addEventListener('focusout', (e) => {
+  if (!e.target.matches?.('input, textarea, select')) return;
+  setTimeout(() => { if (!document.activeElement?.matches?.('input, textarea, select') && $('#sheet').hidden) settleViewport(); }, 120);
+});
 
 // Campo de valor: digita só números, o app desloca os centavos (como na maquininha).
 function bindAmount(input, onChange) {
@@ -221,12 +236,17 @@ const monthNav = () => `<div class="month-nav">
   <strong>${cap(monthLabel(ui.month))}</strong>
   <button data-action="month" data-d="1" aria-label="Próximo mês">›</button></div>`;
 
-function txRow(tx) {
+// accId: na tela de uma conta, transferências mostram + (entrou) ou − (saiu) para essa conta.
+function txRow(tx, accId) {
   const c = catOf(tx.category_id);
   let icon = c.icon, color = c.color, title = tx.description || c.name, sub = c.name, amt = '', cls = '';
   if (tx.type === 'transfer') {
     icon = '🔁'; color = '#0f766e'; title = tx.description || 'Transferência';
     sub = `${accName(tx.account_id)} → ${accName(tx.to_account_id)}`; amt = brl(tx.amount);
+    if (typeof accId === 'string') {
+      const inn = tx.to_account_id === accId;
+      amt = (inn ? '+' : '-') + brl(tx.amount); cls = inn ? 'income' : 'expense';
+    }
   } else if (tx.type === 'card_payment') {
     icon = '💳'; color = '#0f766e'; title = tx.description || 'Pagamento de fatura';
     sub = `${cardName(tx.card_id)} · ${accName(tx.account_id)}`; amt = '-' + brl(tx.amount); cls = 'expense';
@@ -237,64 +257,85 @@ function txRow(tx) {
   }
   const parc = tx.installment_total > 1 ? ` <span class="badge">${tx.installment_no}/${tx.installment_total}</span>` : '';
   const pend = !tx.paid && !tx.card_id ? ' <span class="badge pend">pendente</span>' : '';
+  const est = tx.card_id && tx.type === 'income' ? ' <span class="badge">estorno</span>' : '';
   return `<li data-action="edit-tx" data-id="${tx.id}">
     <div class="ico" style="background:${esc(color)}22">${esc(icon)}</div>
-    <div class="grow"><div class="t">${esc(title)}${parc}${pend}</div><div class="small muted t">${esc(sub)}</div></div>
+    <div class="grow"><div class="t">${esc(title)}${est}${parc}${pend}</div><div class="small muted t">${esc(sub)}</div></div>
     <div class="amt ${cls}">${amt}</div></li>`;
 }
 
+// ---------- início: painéis (a ordem é configurável em Ajustes) ----------
+const HOME_PANELS = { contas: 'Contas', objetivos: 'Objetivos', faturas: 'Faturas do mês', pendentes: 'Próximas contas', categorias: 'Despesas por categoria' };
+const ORDER_KEY = 'financas.homeOrder';
+function homeOrder() {
+  let saved = [];
+  try { saved = JSON.parse(localStorage.getItem(ORDER_KEY)) || []; } catch {}
+  const keys = Object.keys(HOME_PANELS);
+  return [...saved.filter((k) => keys.includes(k)), ...keys.filter((k) => !saved.includes(k))];
+}
+const accIcon = (a) => `<div class="ico" style="background:${a.color ? esc(a.color) + '33' : 'var(--accent-soft)'}">${a.kind === 'dinheiro' ? '💵' : a.kind === 'poupanca' ? '🐷' : '🏦'}</div>`;
+
 function renderHome() {
-  const ym = C.monthOf(today());
+  const ym = ui.month, cur = C.monthOf(today()), mon = monthLabel(ym).split(' ')[0];
   const accs = activeAccounts();
   const balances = accs.map((a) => ({ a, bal: C.accountBalance(a, S.transactions) }));
-  const total = balances.reduce((s, b) => s + b.bal, 0);
+  const proj = C.projectedBalance({ accounts: accs, cards: activeCards(), transactions: live(S.transactions), endDate: C.monthEnd(ym), today: today() });
   const mt = C.monthTotals(S.transactions, ym);
-  const pend = live(S.transactions).filter((t) => !t.paid && !t.card_id && t.type !== 'transfer')
-    .sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5);
-  const cards = activeCards();
-  const br = categoryBreakdown(ym, 'expense', 5);
-  const goals = activeGoals();
+  const showProj = ym >= cur;
+  const parts = [proj.toReceive && `a receber +${brl(proj.toReceive)}`, proj.toPay && `contas −${brl(proj.toPay)}`, proj.invoices && `faturas −${brl(proj.invoices)}`].filter(Boolean);
+
+  const panel = {
+    contas: () => `<div class="card"><h2>Contas</h2>
+      <ul class="list">${balances.map(({ a, bal }) => `<li data-action="go" data-href="#/conta/${a.id}">${accIcon(a)}
+        <div class="grow t">${esc(a.name)}</div><div class="amt ${bal < 0 ? 'expense' : ''}">${brl(bal)}</div></li>`).join('') || '<li class="muted">Nenhuma conta. Crie em Ajustes ⚙️</li>'}</ul></div>`,
+    objetivos: () => {
+      const goals = activeGoals();
+      return `<div class="card"><h2>Objetivos ${goals.length ? '<a class="small" href="#/objetivos" style="color:var(--accent)">Ver todos</a>' : '<button class="btn ghost sm" data-action="new-goal">+ Objetivo</button>'}</h2>
+        ${goals.length ? `<ul class="list">${goals.map(goalRow).join('')}</ul>` : '<div class="empty" style="padding:8px 0">Defina uma meta de valor e acompanhe quanto já guardou.</div>'}</div>`;
+    },
+    faturas: () => {
+      const rows = activeCards().map((c) => { const inv = C.invoiceDueIn(c, ym); return inv && { c, inv: C.invoiceSummary(c, inv, S.transactions, today()) }; }).filter(Boolean);
+      if (!rows.length) return '';
+      return `<div class="card"><h2>Faturas que vencem em ${mon}</h2><ul class="list">${rows.map(({ c, inv }) => `<li data-action="go" data-href="#/fatura/${c.id}/${inv.ym}">
+        <div class="ico" style="background:${esc(c.color || '#6b5bd6')}22">💳</div>
+        <div class="grow"><div class="t">${esc(c.name)} <span class="badge ${inv.status === 'atrasada' ? 'pend' : ''}">${inv.status}</span></div>
+          <div class="small muted">Fecha ${shortDate(inv.closing)} · vence ${shortDate(inv.due)}</div></div>
+        <div class="amt ${inv.status === 'paga' ? '' : 'expense'}">${brl(inv.status === 'paga' ? inv.total : inv.remaining)}</div></li>`).join('')}</ul></div>`;
+    },
+    pendentes: () => {
+      const end = C.monthEnd(ym);
+      const pend = live(S.transactions).filter((t) => !t.paid && !t.card_id && t.type !== 'transfer' && t.date <= end
+        && (C.monthOf(t.date) === ym || (t.date < today() && ym >= cur))).sort((a, b) => a.date.localeCompare(b.date));
+      if (!pend.length) return '';
+      return `<div class="card"><h2>Próximas contas</h2><ul class="list">${pend.slice(0, 8).map((t) => `<li data-action="edit-tx" data-id="${t.id}">
+        <div class="grow"><div class="t">${esc(t.description || catOf(t.category_id).name)}</div>
+        <div class="small ${t.date < today() ? 'expense' : 'muted'}">${t.date < today() ? 'Venceu ' : 'Vence '}${shortDate(t.date)}</div></div>
+        <div class="amt ${t.type === 'income' ? 'income' : 'expense'}">${brl(t.amount)}</div>
+        <button class="btn sm" data-action="mark-paid" data-id="${t.id}">${t.type === 'income' ? 'Recebi' : 'Paguei'}</button></li>`).join('')}
+        ${pend.length > 8 ? `<li class="muted small" style="cursor:default">e mais ${pend.length - 8}…</li>` : ''}</ul></div>`;
+    },
+    categorias: () => {
+      const br = categoryBreakdown(ym, 'expense', 5);
+      return `<div class="card"><h2>Despesas por categoria <a class="small" href="#/relatorios" style="color:var(--accent)">Ver relatório</a></h2>
+        ${br.total ? `<div class="donut-wrap">${donut(br.items)}<div class="legend">${br.items.map((i) => `<div><i style="background:${esc(i.color)}"></i>
+          <span class="n">${esc(i.name)}</span><span>${Math.round((i.value / br.total) * 100)}%</span></div>`).join('')}</div></div>`
+          : `<div class="empty">Sem despesas em ${mon}.</div>`}</div>`;
+    },
+  };
 
   return `
   <div class="card">
-    <h2>Saldo em contas ${eyeBtn()}</h2>
-    <div class="big ${total < 0 ? 'expense' : ''}">${brl(total)}</div>
+    <h2>Saldo atual ${eyeBtn()}</h2>
+    <div class="big ${proj.current < 0 ? 'expense' : ''}" id="saldo-atual">${brl(proj.current)}</div>
+    ${showProj ? `<div class="forecast">
+      <div class="spread"><span class="small muted">Previsto no fim de ${mon}</span><strong class="${proj.predicted < 0 ? 'expense' : ''}" id="saldo-previsto">${brl(proj.predicted)}</strong></div>
+      ${parts.length ? `<div class="small muted">${parts.join(' · ')}</div>` : '<div class="small muted">Nada pendente até lá</div>'}</div>` : ''}
     <div class="grid2" style="margin-top:12px">
-      <button class="stat tap" data-action="home-list" data-k="income"><div class="small muted">Receitas em ${monthLabel(ym).split(' ')[0]}</div><div class="v income">${brl(mt.income)}</div></button>
-      <button class="stat tap" data-action="home-list" data-k="expense"><div class="small muted">Despesas em ${monthLabel(ym).split(' ')[0]}</div><div class="v expense">${brl(mt.expense)}</div></button>
+      <button class="stat tap" data-action="home-list" data-k="income"><div class="small muted">Receitas em ${mon}</div><div class="v income">${brl(mt.income)}</div></button>
+      <button class="stat tap" data-action="home-list" data-k="expense"><div class="small muted">Despesas em ${mon}</div><div class="v expense">${brl(mt.expense)}</div></button>
     </div>
   </div>
-
-  <div class="card"><h2>Contas <button class="btn ghost sm" data-action="new-account">+ Conta</button></h2>
-    <ul class="list">${balances.map(({ a, bal }) => `<li data-action="edit-account" data-id="${a.id}">
-      <div class="ico" style="background:var(--accent-soft)">${a.kind === 'dinheiro' ? '💵' : a.kind === 'poupanca' ? '🐷' : '🏦'}</div>
-      <div class="grow t">${esc(a.name)}</div><div class="amt ${bal < 0 ? 'expense' : ''}">${brl(bal)}</div></li>`).join('') || '<li class="muted">Nenhuma conta</li>'}</ul>
-  </div>
-
-  <div class="card"><h2>Objetivos ${goals.length ? '<a class="small" href="#/objetivos" style="color:var(--accent)">Ver todos</a>' : '<button class="btn ghost sm" data-action="new-goal">+ Objetivo</button>'}</h2>
-    ${goals.length ? `<ul class="list">${goals.map(goalRow).join('')}</ul>`
-      : '<div class="empty" style="padding:8px 0">Defina uma meta de valor e acompanhe quanto já guardou.</div>'}
-  </div>
-
-  ${cards.length ? `<div class="card"><h2>Faturas atuais</h2><ul class="list">${cards.map((c) => {
-    const inv = C.invoiceSummary(c, C.invoiceMonthFor(c, today()), S.transactions);
-    return `<li data-action="go" data-href="#/fatura/${c.id}/${inv.ym}">
-      <div class="ico" style="background:${esc(c.color || '#6b5bd6')}22">💳</div>
-      <div class="grow"><div class="t">${esc(c.name)}</div><div class="small muted">Fecha ${shortDate(inv.closing)} · vence ${shortDate(inv.due)}</div></div>
-      <div class="amt expense">${brl(inv.total)}</div></li>`;
-  }).join('')}</ul></div>` : ''}
-
-  ${pend.length ? `<div class="card"><h2>Próximas contas</h2><ul class="list">${pend.map((t) => `<li data-action="edit-tx" data-id="${t.id}">
-      <div class="grow"><div class="t">${esc(t.description || catOf(t.category_id).name)}</div>
-      <div class="small ${t.date < today() ? 'expense' : 'muted'}">${t.date < today() ? 'Venceu ' : 'Vence '}${shortDate(t.date)}</div></div>
-      <div class="amt ${t.type === 'income' ? 'income' : 'expense'}">${brl(t.amount)}</div>
-      <button class="btn sm" data-action="mark-paid" data-id="${t.id}">${t.type === 'income' ? 'Recebi' : 'Paguei'}</button></li>`).join('')}</ul></div>` : ''}
-
-  <div class="card"><h2>Despesas por categoria <a class="small" href="#/relatorios" style="color:var(--accent)">Ver relatório</a></h2>
-    ${br.total ? `<div class="donut-wrap">${donut(br.items)}<div class="legend">${br.items.map((i) => `<div><i style="background:${esc(i.color)}"></i>
-      <span class="n">${esc(i.name)}</span><span>${Math.round((i.value / br.total) * 100)}%</span></div>`).join('')}</div></div>`
-      : '<div class="empty">Sem despesas neste mês ainda.<br>Toque em <b>+</b> para registrar.</div>'}
-  </div>`;
+  ${homeOrder().map((k) => panel[k]()).join('\n')}`;
 }
 
 function renderTransactions() {
@@ -373,7 +414,35 @@ function renderInvoice(cardId, ym) {
   </div>
   ${pays.length ? `<div class="card" style="padding:2px 12px"><ul class="list">${pays.map(txRow).join('')}</ul></div>` : ''}
   <div class="card" style="padding:2px 12px"><ul class="list">${items.map(txRow).join('') || '<li class="muted">Nenhuma compra nesta fatura.</li>'}</ul></div>
+  <button class="btn ghost block" style="margin-bottom:10px" data-action="new-refund" data-card="${c.id}" data-ym="${ym}">↩︎ Lançar estorno</button>
   <a href="#/cartoes" class="btn ghost block">‹ Voltar aos cartões</a>`;
+}
+
+function renderAccount(id) {
+  const a = live(S.accounts).find((x) => x.id === id);
+  if (!a) return '<div class="empty">Conta não encontrada.</div><a href="#/inicio" class="btn ghost block">‹ Início</a>';
+  const bal = C.accountBalance(a, S.transactions);
+  const txs = live(S.transactions).filter((t) => C.monthOf(t.date) === ui.month && !(t.card_id && t.type !== 'card_payment')
+    && (t.account_id === a.id || t.to_account_id === a.id))
+    .sort((x, y) => y.date.localeCompare(x.date) || (y.created_at || '').localeCompare(x.created_at || ''));
+  let inc = 0, out = 0;
+  for (const t of txs) { const e = C.effectOnAccount({ ...t, paid: true }, a.id); if (e > 0) inc += e; else out -= e; }
+  const groups = new Map();
+  for (const t of txs) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
+  return `<div class="card">
+    <h2><span class="row" style="color:var(--text);gap:8px">${accIcon(a)} ${esc(a.name)}</span>
+      <span class="row" style="gap:4px">${eyeBtn()}<button class="btn ghost sm" data-action="edit-account" data-id="${a.id}">Editar</button></span></h2>
+    <div class="small muted">Saldo atual</div>
+    <div class="big ${bal < 0 ? 'expense' : ''}">${brl(bal)}</div>
+  </div>
+  ${monthNav()}
+  <div class="card"><div class="grid2">
+    <div class="stat"><div class="small muted">Entradas</div><div class="v income">${brl(inc)}</div></div>
+    <div class="stat"><div class="small muted">Saídas</div><div class="v expense">${brl(out)}</div></div></div></div>
+  <div id="acc-groups">${groups.size ? [...groups].map(([d, list]) => `<div class="day-h"><span>${dayLabel(d)}</span></div>
+    <div class="card" style="padding:2px 12px"><ul class="list">${list.map((t) => txRow(t, a.id)).join('')}</ul></div>`).join('')
+    : '<div class="empty">Nenhum lançamento nesta conta neste mês.</div>'}</div>
+  <a href="#/inicio" class="btn ghost block">‹ Início</a>`;
 }
 
 function renderGoals() {
@@ -469,8 +538,13 @@ function renderSettings() {
   return `
   <div class="card"><h2>☁️ Nuvem (Supabase)</h2>${cloud}</div>
   <div class="card"><h2>Contas <button class="btn ghost sm" data-action="new-account">+ Conta</button></h2>
-    <ul class="list">${accs.map((a) => `<li data-action="edit-account" data-id="${a.id}"><div class="grow t">${esc(a.name)}${a.archived ? ' <span class="badge">arquivada</span>' : ''}</div>
+    <ul class="list">${accs.map((a) => `<li data-action="edit-account" data-id="${a.id}">${accIcon(a)}<div class="grow t">${esc(a.name)}${a.archived ? ' <span class="badge">arquivada</span>' : ''}</div>
       <div class="amt">${brl(C.accountBalance(a, S.transactions))}</div></li>`).join('')}</ul></div>
+  <div class="card"><h2>Ordem dos painéis no Início</h2>
+    <p class="small muted" style="margin:-4px 0 6px">O saldo fica sempre no topo.</p>
+    <ul class="list">${homeOrder().map((k, i, arr) => `<li style="cursor:default" data-panel="${k}"><div class="grow t">${HOME_PANELS[k]}</div>
+      <button class="btn ghost sm" data-action="home-move" data-k="${k}" data-d="-1" aria-label="Subir ${HOME_PANELS[k]}" ${i === 0 ? 'disabled' : ''}>↑</button>
+      <button class="btn ghost sm" data-action="home-move" data-k="${k}" data-d="1" aria-label="Descer ${HOME_PANELS[k]}" ${i === arr.length - 1 ? 'disabled' : ''}>↓</button></li>`).join('')}</ul></div>
   <div class="card"><h2>Categorias <button class="btn ghost sm" data-action="new-category">+ Categoria</button></h2>
     ${['expense', 'income'].map((t) => `<div class="small muted" style="margin-top:6px">${t === 'expense' ? 'Despesas' : 'Receitas'}</div>
       <ul class="list">${cats(t).map((c) => `<li data-action="edit-category" data-id="${c.id}">
@@ -492,8 +566,13 @@ function renderWelcome() {
 }
 
 // ---------- roteamento ----------
-const TITLES = { inicio: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', relatorios: 'Relatórios', ajustes: 'Ajustes', fatura: 'Fatura', objetivos: 'Objetivos', objetivo: 'Objetivo' };
-const TAB_OF = { fatura: 'cartoes', objetivos: 'inicio', objetivo: 'inicio' };
+const TITLES = { inicio: 'Início', lancamentos: 'Lançamentos', cartoes: 'Cartões', relatorios: 'Relatórios', ajustes: 'Ajustes', fatura: 'Fatura', objetivos: 'Objetivos', objetivo: 'Objetivo', conta: 'Conta' };
+const TAB_OF = { fatura: 'cartoes', objetivos: 'inicio', objetivo: 'inicio', conta: 'inicio' };
+// No Início o título do topo é o mês, com setas; tocar no mês volta para o mês atual.
+const topMonth = () => `<span class="top-month">
+  <button data-action="month" data-d="-1" aria-label="Mês anterior">‹</button>
+  <button data-action="month-today" class="m ${ui.month === C.monthOf(today()) ? '' : 'other'}">${cap(monthLabel(ui.month))}</button>
+  <button data-action="month" data-d="1" aria-label="Próximo mês">›</button></span>`;
 const onboarded = () => localStorage.getItem('financas.onboarded') === '1';
 
 function render() {
@@ -501,11 +580,13 @@ function render() {
   const view = $('#view');
   const y = name === render.last ? window.scrollY : 0;
   let html;
-  if (!onboarded() && name !== 'ajustes') { html = renderWelcome(); $('#title').textContent = 'Finanças'; }
+  if (!onboarded() && name !== 'ajustes') { html = renderWelcome(); $('#title').classList.remove('has-month'); $('#title').textContent = 'Finanças'; }
   else {
-    const fn = { inicio: renderHome, lancamentos: renderTransactions, cartoes: renderCards, relatorios: renderReports, ajustes: renderSettings, fatura: renderInvoice, objetivos: renderGoals, objetivo: renderGoal }[name] || renderHome;
+    const fn = { inicio: renderHome, lancamentos: renderTransactions, cartoes: renderCards, relatorios: renderReports, ajustes: renderSettings, fatura: renderInvoice, objetivos: renderGoals, objetivo: renderGoal, conta: renderAccount }[name] || renderHome;
     html = fn(...args);
-    $('#title').textContent = TITLES[name] || 'Finanças';
+    const isHome = !TITLES[name] || name === 'inicio';
+    $('#title').classList.toggle('has-month', isHome);
+    if (isHome) $('#title').innerHTML = topMonth(); else $('#title').textContent = TITLES[name];
   }
   const searchFocused = document.activeElement?.id === 'tx-search';
   view.innerHTML = html;
@@ -525,6 +606,11 @@ function txPreset() {
     if (!c) return {};
     const ym = args[1] || C.invoiceMonthFor(c, today());
     return { type: 'expense', source: 'card:' + c.id, date: C.invoiceDateFor(c, ym, today()) };
+  }
+  if (name === 'conta') {
+    const a = activeAccounts().find((x) => x.id === args[0]);
+    const cur = C.monthOf(today());
+    return a ? { type: 'expense', source: 'acc:' + a.id, ...(ui.month !== cur ? { date: ui.month > cur ? ui.month + '-01' : C.monthEnd(ui.month), paid: ui.month < cur } : {}) } : {};
   }
   if (name !== 'lancamentos') return {};
   const lastCard = (localStorage.getItem('financas.lastSource') || '').match(/^card:(.+)$/)?.[1];
@@ -554,10 +640,15 @@ function txForm(existing, preset = {}) {
     ...pre,
   };
   if (accountOnly && !f.source?.startsWith('acc:')) f.source = defaultAcc;
+  // Receita só cai no cartão (estorno) se isso foi pedido; o último cartão usado não vale para receitas.
+  const accountForIncome = () => { if (!editing && f.type === 'income' && !pre.source && f.source?.startsWith('card:')) f.source = defaultAcc; };
+  accountForIncome();
 
   const sourceOptions = () => {
     const a = activeAccounts().map((x) => `<option value="acc:${x.id}">🏦 ${esc(x.name)}</option>`).join('');
-    const c = f.type === 'expense' || (f.type === 'income' && f.card_id) ? activeCards().map((x) => `<option value="card:${x.id}">💳 ${esc(x.name)}</option>`).join('') : '';
+    // Receita no cartão = estorno (reduz a fatura e as despesas do mês)
+    const c = f.type === 'expense' || f.type === 'income'
+      ? activeCards().map((x) => `<option value="card:${x.id}">💳 ${esc(x.name)}${f.type === 'income' ? ' (estorno)' : ''}</option>`).join('') : '';
     return a + c;
   };
 
@@ -594,8 +685,13 @@ function txForm(existing, preset = {}) {
       src.innerHTML = sourceOptions();
       if (![...src.options].some((o) => o.value === f.source)) f.source = src.options[0]?.value;
       src.value = f.source;
-      if (isT) { const to = $('#f-to', sh); if (f.to_account_id) to.value = f.to_account_id; }
+      if (isT) { // destino padrão: uma conta diferente da origem
+        const to = $('#f-to', sh), srcId = f.source?.slice(4);
+        if (!f.to_account_id || f.to_account_id === srcId) f.to_account_id = activeAccounts().find((a) => a.id !== srcId)?.id || f.to_account_id;
+        if (f.to_account_id) to.value = f.to_account_id;
+      }
       const isCard = f.source?.startsWith('card:');
+      if (f.type === 'income' && isCard) $('#f-src-label', sh).textContent = 'Estorno no cartão';
       $('#f-paid-wrap', sh).classList.toggle('hidden', isCard);
       $('#f-paid-label', sh).textContent = f.type === 'income' ? 'Já foi recebido' : 'Já foi pago';
       const inst = $('#f-inst-wrap', sh), rep = $('#f-rep-wrap', sh);
@@ -610,7 +706,7 @@ function txForm(existing, preset = {}) {
       }
     };
     sh.querySelectorAll('#f-type button').forEach((b) => b.addEventListener('click', () => {
-      if (f.type !== b.dataset.t) { f.type = b.dataset.t; f.category_id = null; }
+      if (f.type !== b.dataset.t) { f.type = b.dataset.t; f.category_id = null; accountForIncome(); }
       refresh();
     }));
     $('#f-cats', sh).addEventListener('click', (e) => {
@@ -724,6 +820,7 @@ function accountForm(acc) {
       <option value="corrente">Conta corrente</option><option value="poupanca">Poupança</option><option value="dinheiro">Dinheiro</option><option value="outra">Outra</option></select></div>
     <div class="field"><label>Saldo inicial</label><input id="a-bal" inputmode="numeric" data-cents="${Math.abs(acc?.initial_balance || 0)}">
       <label class="switch"><span class="small">Saldo inicial negativo</span><input type="checkbox" id="a-neg" ${(acc?.initial_balance || 0) < 0 ? 'checked' : ''}></label></div>
+    <div class="field"><label>Cor do ícone</label><input id="a-color" type="color" value="${acc?.color || '#0f766e'}" style="height:44px;padding:4px"></div>
     ${acc ? `<label class="switch"><span>Arquivada (some das listas)</span><input type="checkbox" id="a-arch" ${acc.archived ? 'checked' : ''}></label>` : ''}
     <div class="actions"><button class="btn block" id="a-save">Salvar</button>${acc ? '<button class="btn danger block" id="a-del">Excluir conta</button>' : ''}</div>`, (sh) => {
     $('#a-kind', sh).value = acc?.kind || 'corrente';
@@ -732,7 +829,7 @@ function accountForm(acc) {
       const name = $('#a-name', sh).value.trim();
       if (!name) return toast('Informe o nome');
       const bal = centsOf($('#a-bal', sh)) * ($('#a-neg', sh).checked ? -1 : 1);
-      await save('accounts', [{ ...(acc || { id: uuid() }), name, kind: $('#a-kind', sh).value, initial_balance: bal, archived: $('#a-arch', sh)?.checked || false }]);
+      await save('accounts', [{ ...(acc || { id: uuid() }), name, kind: $('#a-kind', sh).value, initial_balance: bal, color: $('#a-color', sh).value, archived: $('#a-arch', sh)?.checked || false }]);
       closeSheet(); toast('Conta salva');
     });
     $('#a-del', sh)?.addEventListener('click', async () => {
@@ -952,7 +1049,16 @@ const actions = {
   'edit-goal': (d) => { const g = byId('goals', d.id); if (g) goalForm(g); },
   'goal-move': (d) => { const g = byId('goals', d.id); if (g) goalEntryForm(g, d.k); },
   'edit-goal-entry': (d) => { const e = byId('goal_entries', d.id); const g = e && byId('goals', e.goal_id); if (g) goalEntryForm(g, e.kind, e); },
-  'home-list': (d) => { ui.month = C.monthOf(today()); ui.txFilter = d.k; ui.search = ''; location.hash = '#/lancamentos'; },
+  'home-list': (d) => { ui.txFilter = d.k; ui.search = ''; location.hash = '#/lancamentos'; }, // mantém o mês escolhido no Início
+  'month-today': () => { ui.month = C.monthOf(today()); render(); },
+  'home-move': (d) => {
+    const order = homeOrder(), i = order.indexOf(d.k), j = i + Number(d.d);
+    if (i < 0 || j < 0 || j >= order.length) return;
+    [order[i], order[j]] = [order[j], order[i]];
+    try { localStorage.setItem(ORDER_KEY, JSON.stringify(order)); } catch {}
+    render();
+  },
+  'new-refund': (d) => { const c = byId('cards', d.card); if (c) txForm(null, { type: 'income', source: 'card:' + c.id, date: C.invoiceDateFor(c, d.ym, today()) }); },
   'report-type': (d) => { ui.reportType = d.k; render(); },
   'cat-drill': (d) => { ui.search = d.id ? catOf(d.id).name : ''; ui.txFilter = ui.reportType; location.hash = '#/lancamentos'; },
   'edit-tx': (d) => { const t = byId('transactions', d.id); if (t) txForm(t); },

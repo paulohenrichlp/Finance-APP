@@ -5,7 +5,7 @@
 import { TABLES, getAll, putMany, getMeta, setMeta } from './db.js';
 
 export const COLUMNS = {
-  accounts: ['id', 'name', 'kind', 'initial_balance', 'archived', 'created_at', 'updated_at', 'deleted_at'],
+  accounts: ['id', 'name', 'kind', 'initial_balance', 'color', 'archived', 'created_at', 'updated_at', 'deleted_at'],
   categories: ['id', 'name', 'type', 'icon', 'color', 'parent_id', 'created_at', 'updated_at', 'deleted_at'],
   cards: ['id', 'name', 'credit_limit', 'closing_day', 'due_day', 'account_id', 'color', 'archived', 'created_at', 'updated_at', 'deleted_at'],
   transactions: ['id', 'type', 'amount', 'date', 'description', 'notes', 'account_id', 'to_account_id', 'card_id',
@@ -19,6 +19,10 @@ export const COLUMNS = {
 // são puladas sem travar a sincronização das outras.
 const OPTIONAL = new Set(['goals', 'goal_entries']);
 const isMissingTable = (e) => e.status === 404 || /schema cache|does not exist/i.test(e.message || '');
+// Colunas novas em tabelas antigas: se faltarem no Supabase, o registro sobe sem elas e continua
+// marcado como pendente enquanto tiver valor nelas (sobe completo depois que o schema.sql for rodado).
+const OPTIONAL_COLUMNS = { accounts: ['color'] };
+const isMissingColumn = (e) => /column/i.test(e.message || '') && /schema cache|does not exist/i.test(e.message || '');
 
 const CFG_KEY = 'financas.supabase';
 const SESSION_KEY = 'financas.session';
@@ -122,13 +126,22 @@ async function doSync(onPulled) {
     const dirty = (await getAll(table)).filter((r) => r._dirty);
     for (let i = 0; i < dirty.length; i += 200) {
       const chunk = dirty.slice(i, i + 200);
-      await rest(`${table}?on_conflict=id`, {
-        method: 'POST', body: chunk.map((r) => clean(table, r)),
-        prefer: 'resolution=merge-duplicates,return=minimal',
+      const opt = OPTIONAL_COLUMNS[table] || [];
+      const send = (drop) => rest(`${table}?on_conflict=id`, {
+        method: 'POST', prefer: 'resolution=merge-duplicates,return=minimal',
+        body: chunk.map((r) => { const c = clean(table, r); for (const k of drop) delete c[k]; return c; }),
       });
+      let dropped = [];
+      try { await send(missing.has(`${table}.cols`) ? opt : []); if (missing.has(`${table}.cols`)) dropped = opt; } catch (e) {
+        if (!opt.length || !isMissingColumn(e)) throw e;
+        missing.add(`${table}.cols`); dropped = opt;
+        await send(opt);
+      }
       // Só limpa a marca se o registro não mudou de novo enquanto enviávamos
+      // (e se nenhum valor ficou para trás por falta de coluna no Supabase)
       const now = new Map((await getAll(table)).map((r) => [r.id, r]));
-      const toClear = chunk.filter((r) => now.get(r.id)?.updated_at === r.updated_at).map((r) => ({ ...now.get(r.id), _dirty: 0 }));
+      const toClear = chunk.filter((r) => now.get(r.id)?.updated_at === r.updated_at && !dropped.some((k) => r[k] != null))
+        .map((r) => ({ ...now.get(r.id), _dirty: 0 }));
       await putMany(table, toClear);
       pushed += chunk.length;
     }
@@ -148,7 +161,10 @@ async function doSync(onPulled) {
         // Vale a alteração mais recente
         if (!l || !l._dirty || (r.updated_at || '') >= (l.updated_at || '')) {
           const { user_id, synced_at, ...rest } = r;
-          accept.push({ ...rest, _dirty: 0 });
+          // Campos que o servidor ainda não tem (coluna nova) ficam com o valor local;
+          // se havia valor local nelas, o registro continua pendente para subir depois.
+          const absent = (OPTIONAL_COLUMNS[table] || []).filter((k) => !(k in r) && l?.[k] != null);
+          accept.push({ ...(absent.length ? l : {}), ...rest, _dirty: absent.length && l._dirty ? 1 : 0 });
         }
       }
       await putMany(table, accept);
