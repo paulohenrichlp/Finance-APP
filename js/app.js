@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
