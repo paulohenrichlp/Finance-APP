@@ -67,6 +67,29 @@ export async function signIn(email, password) {
 
 export function signOut() { setSession(null); }
 
+// Trocar senha: confirma a senha atual entrando de novo (isso também satisfaz o "login recente"
+// que o Supabase pode exigir) e depois grava a nova.
+export async function changePassword(current, next) {
+  const s = getSession();
+  if (!s?.email) throw new Error('Não conectado');
+  try { await signIn(s.email, current); } catch (e) {
+    throw /invalid login/i.test(e.message) ? new Error('Senha atual incorreta') : e;
+  }
+  const cfg = getConfig();
+  const res = await fetch(`${cfg.url}/auth/v1/user`, {
+    method: 'PUT',
+    headers: { apikey: cfg.key, Authorization: `Bearer ${await accessToken()}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password: next }),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const code = d.error_code || d.code;
+    throw new Error(code === 'same_password' ? 'A nova senha precisa ser diferente da atual'
+      : code === 'weak_password' ? 'Senha fraca: use uma senha mais longa, com letras e números'
+      : d.msg || d.message || d.error_description || `Erro ${res.status}`);
+  }
+}
+
 async function accessToken() {
   const s = getSession();
   if (!s) throw new Error('Não conectado');

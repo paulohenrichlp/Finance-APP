@@ -6,7 +6,7 @@ const db = { accounts: new Map(), categories: new Map(), cards: new Map(), trans
 if (process.argv.includes('--sem-objetivos')) { delete db.goals; delete db.goal_entries; }
 // "--sem-cor" simula Supabase sem a coluna accounts.color (v1.0.4); o PostgREST recusa chave desconhecida
 const SEM_COR = process.argv.includes('--sem-cor');
-const UID = 'user-1'; let clock = 0;
+const UID = 'user-1'; let clock = 0; let PASSWORD = 'senha123'; let swBump = '';
 const stamp = () => new Date(Date.UTC(2026, 0, 1) + (++clock) * 1000).toISOString();
 const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
 http.createServer(async (req, res) => {
@@ -18,11 +18,19 @@ http.createServer(async (req, res) => {
   if (u.pathname.startsWith('/app')) {
     let p = path.join(ROOT, u.pathname.slice(4) || '/'); if (fs.existsSync(p) && fs.statSync(p).isDirectory()) p = path.join(p, 'index.html');
     if (!fs.existsSync(p)) { res.writeHead(404); return res.end(); }
-    res.writeHead(200, { 'Content-Type': mime[path.extname(p)] || 'application/octet-stream' }); return res.end(fs.readFileSync(p));
+    res.writeHead(200, { 'Content-Type': mime[path.extname(p)] || 'application/octet-stream' });
+    return res.end(path.basename(p) === 'sw.js' && swBump ? fs.readFileSync(p, 'utf8') + '\n// ' + swBump : fs.readFileSync(p));
   }
+  if (u.pathname === '/auth/v1/user' && req.method === 'PUT') {
+    if (req.headers.authorization !== 'Bearer tok') return json(401, { msg: 'jwt' });
+    const { password } = JSON.parse(body);
+    if (password === PASSWORD) return json(422, { error_code: 'same_password', msg: 'New password should be different from the old password.' });
+    PASSWORD = password; return json(200, { id: UID });
+  }
+  if (u.pathname === '/__bump-sw' && req.method === 'POST') { swBump = String(Date.now()); return json(200, {}); }
   if (u.pathname === '/auth/v1/token') {
     const b = JSON.parse(body);
-    if (b.password && b.password !== 'senha123') return json(400, { error_description: 'Invalid login credentials' });
+    if (b.password && b.password !== PASSWORD) return json(400, { error_description: 'Invalid login credentials' });
     return json(200, { access_token: 'tok', refresh_token: 'ref', expires_in: 3600, user: { id: UID, email: b.email || 'eu@x.com' } });
   }
   const m = u.pathname.match(/^\/rest\/v1\/(\w+)$/);

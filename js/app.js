@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.7';
+const VERSION = '1.0.8';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -545,7 +545,8 @@ function renderSettings() {
   } else {
     cloud = `<div class="spread"><span>Conectado como</span><strong>${esc(ses.email || '')}</strong></div>
       <div class="spread small muted" style="margin:6px 0 10px"><span>Última sincronização</span><span id="last-sync">—</span></div>
-      <div class="grid2"><button class="btn" data-action="sync-now">Sincronizar agora</button><button class="btn ghost" data-action="logout">Sair</button></div>`;
+      <div class="grid2"><button class="btn" data-action="sync-now">Sincronizar agora</button><button class="btn ghost" data-action="logout">Sair</button></div>
+      <button class="btn ghost block" style="margin-top:8px" data-action="change-password">Trocar senha</button>`;
   }
   const accs = live(S.accounts).sort((a, b) => a.archived - b.archived || a.name.localeCompare(b.name));
   return `
@@ -1104,6 +1105,13 @@ const actions = {
     Sync.signOut(); await wipeDevice(); updateDot(); location.hash = '#/ajustes'; render();
   },
   'reset-cfg': () => { Sync.setConfig(null); render(); },
+  'change-password': () => openSheet('Trocar senha', `<form id="pw-form">
+    <div class="field"><label>Senha atual</label><input name="current" type="password" required autocomplete="current-password"></div>
+    <div class="field"><label>Nova senha</label><input name="next" type="password" required autocomplete="new-password"></div>
+    <div class="field"><label>Repita a nova senha</label><input name="again" type="password" required autocomplete="new-password"></div>
+    <p class="small muted">Mínimo de 6 caracteres. Precisa de internet.</p>
+    <button class="btn block">Salvar nova senha</button></form>`),
+  'apply-update': () => location.reload(),
   'start-local': async () => { await seedDefaults(); localStorage.setItem('financas.onboarded', '1'); location.hash = '#/inicio'; render(); },
   'start-cloud': () => { location.hash = '#/ajustes'; },
 };
@@ -1135,6 +1143,14 @@ document.addEventListener('submit', async (e) => {
       if (!/^https:\/\//.test(url)) throw new Error('A URL deve começar com https://');
       Sync.setConfig({ url, key: String(fd.get('key')) });
       render();
+    } else if (e.target.id === 'pw-form') {
+      const next = String(fd.get('next'));
+      if (next.length < 6) throw new Error('A nova senha precisa ter pelo menos 6 caracteres');
+      if (next !== String(fd.get('again'))) throw new Error('As duas senhas novas não são iguais');
+      const btn = e.target.querySelector('button'); btn.disabled = true; btn.textContent = 'Salvando…';
+      try { await Sync.changePassword(String(fd.get('current')), next); } finally { btn.disabled = false; btn.textContent = 'Salvar nova senha'; }
+      closeSheet(); toast('Senha alterada. Nos outros aparelhos, use a nova senha ao entrar de novo.');
+      return;
     } else if (e.target.id === 'login-form') {
       const btn = e.target.querySelector('button'); btn.disabled = true; btn.textContent = 'Entrando…';
       await Sync.signIn(String(fd.get('email')).trim(), String(fd.get('password')));
@@ -1148,7 +1164,9 @@ document.addEventListener('submit', async (e) => {
       location.hash = '#/inicio'; render();
     }
   } catch (err) {
-    toast(err.message.includes('Invalid login') ? 'E-mail ou senha incorretos' : err.message);
+    toast(err.message.includes('Invalid login') ? 'E-mail ou senha incorretos'
+      : /failed to fetch|load failed|networkerror/i.test(err.message) ? 'Sem internet: tente de novo quando conectar' : err.message);
+    if (e.target.id === 'pw-form') return; // mantém o formulário aberto para corrigir
     render();
   }
 });
@@ -1180,7 +1198,21 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
   } catch (e) {
     $('#view').innerHTML = `<div class="empty">Erro ao abrir o banco local: ${esc(e.message)}</div>`;
   }
-  if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  // Aviso de versão nova: o service worker novo assume a página (controllerchange) e aparece a faixa "Atualizar".
+  if ('serviceWorker' in navigator && isSecureContext) {
+    const hadController = !!navigator.serviceWorker.controller; // na primeira instalação não é atualização
+    navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) $('#update-bar').hidden = false; });
+    navigator.serviceWorker.register('sw.js').then((reg) => {
+      const check = () => reg.update().catch(() => {});
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+      setInterval(check, 30 * 60 * 1000);
+    }).catch(() => {});
+  }
+  try { // depois de atualizar, confirma a versão nova
+    const seen = localStorage.getItem('financas.version');
+    if (seen && seen !== VERSION) toast(`App atualizado para a versão ${VERSION}`);
+    localStorage.setItem('financas.version', VERSION);
+  } catch {}
 })();
 
 // Exposto para testes automatizados

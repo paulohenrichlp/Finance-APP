@@ -61,12 +61,14 @@ O ponto ao lado da engrenagem mostra a sincronização: verde = em dia, amarelo 
 - **Estorno no cartão**: na tela da fatura, toque em **Lançar estorno**. Ele reduz a fatura e as despesas do mês e aparece só nos lançamentos do cartão (fatura e filtro Cartão), nunca em Receitas.
 - **Sair** (em Ajustes): envia o que falta para a nuvem e apaga os dados deste aparelho. Ao entrar de novo, eles voltam da nuvem. Se algo não conseguiu subir (sem internet), o app avisa antes. Assim, outra pessoa pode entrar com o login dela no mesmo celular sem ver os seus dados.
 - **Mais de um usuário**: crie em Authentication → Users → Add user (com Auto Confirm User). Cada usuário só vê os próprios dados.
+- **Trocar senha**: Ajustes ⚙️ → **Trocar senha** (pede a senha atual; precisa de internet).
+- **Versão nova**: quando houver atualização publicada, aparece a faixa **Nova versão do app disponível**; toque em **Atualizar**. O aviso aparece ao abrir o app ou ao voltar para ele.
 - **Exclusão** é sempre lógica (fica marcada e é sincronizada).
 - **Sincronização**: o iPhone é a fonte primária. Quando o mesmo registro é alterado em dois lugares, vale a alteração mais recente.
 
 ## Atualizar o app
 
-Depois de mudar arquivos, aumente a versão em `js/app.js` (`const VERSION`) e em `sw.js` (`const CACHE = 'financas-v…'`) e publique de novo. No iPhone, feche e abra o app (às vezes duas vezes) para ele pegar a versão nova.
+Depois de mudar arquivos, aumente a versão em `js/app.js` (`const VERSION`) e em `sw.js` (`const CACHE = 'financas-v…'`) e publique de novo. A partir da 1.0.8, quem estiver usando o app vê a faixa **Nova versão do app disponível** e toca em **Atualizar**.
 
 Quando uma versão mudar o banco (como a 1.0.3, que criou os Objetivos, e a 1.0.4, que criou a cor das contas), rode de novo o `supabase/schema.sql` inteiro no **SQL Editor** do Supabase. Ele não apaga dados. Até fazer isso, o app funciona normalmente, mas o que for novo fica só no aparelho, e o ponto de sincronização fica amarelo.
 

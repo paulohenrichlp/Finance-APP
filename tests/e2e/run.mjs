@@ -330,5 +330,37 @@ assert.ok(!(await S()).transactions.some((t) => t.id === 'alheio-1'), 'dado de o
 assert.equal(await serverTx(), nServer, 'nada de outra pessoa subiu');
 assert.equal(await page.evaluate(() => localStorage.getItem('financas.owner')), 'user-1');
 console.log('v1.0.7: ok (sair apaga o aparelho)', { avisouPendentes: avisou });
+// 15) v1.0.8: trocar senha
+const toastHas = (t) => page.waitForSelector(`#toast.show:has-text("${t}")`);
+await go('#/ajustes'); await page.click('[data-action=change-password]');
+await page.fill('#pw-form [name=current]', 'errada'); await page.fill('#pw-form [name=next]', 'nova456'); await page.fill('#pw-form [name=again]', 'nova456');
+await page.click('#pw-form button'); await toastHas('Senha atual incorreta');
+assert.ok(await page.locator('#pw-form').count(), 'formulário continua aberto após erro');
+assert.ok(await page.locator('[data-action=logout]').count(), 'senha errada não desconecta');
+await page.fill('#pw-form [name=current]', 'senha123'); await page.fill('#pw-form [name=again]', 'outra999');
+await page.click('#pw-form button'); await toastHas('não são iguais');
+await page.fill('#pw-form [name=next]', 'senha123'); await page.fill('#pw-form [name=again]', 'senha123');
+await page.click('#pw-form button'); await toastHas('diferente da atual');
+await page.fill('#pw-form [name=next]', 'nova456'); await page.fill('#pw-form [name=again]', 'nova456');
+await page.click('#pw-form button'); await toastHas('Senha alterada');
+assert.equal(await page.locator('#pw-form').count(), 0, 'formulário fecha');
+const loginWith = (password) => fetch('http://localhost:5600/auth/v1/token?grant_type=password', { method: 'POST', body: JSON.stringify({ email: 'eu@x.com', password }) }).then((r) => r.status);
+assert.equal(await loginWith('nova456'), 200, 'senha nova vale'); assert.equal(await loginWith('senha123'), 400, 'senha antiga não vale');
+console.log('v1.0.8: ok (trocar senha)');
+// 16) v1.0.8: aviso de versão nova
+await go('#/inicio');
+await page.waitForFunction(() => !!navigator.serviceWorker?.controller, null, { timeout: 10000 });
+await page.reload(); await page.waitForSelector('text=Saldo atual');
+await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+assert.ok(await page.locator('#update-bar').isHidden(), 'sem aviso enquanto não há versão nova');
+await fetch('http://localhost:5600/__bump-sw', { method: 'POST' });
+await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+await page.waitForSelector('#update-bar', { state: 'visible', timeout: 10000 });
+await shot('16-atualizacao');
+await page.evaluate(() => localStorage.setItem('financas.version', '0.0.0'));
+await page.click('[data-action=apply-update]');
+await toastHas('App atualizado para a versão');
+assert.ok(await page.locator('#update-bar').isHidden(), 'aviso some depois de atualizar');
+console.log('v1.0.8: ok (aviso de versão nova)');
 console.log('ERROS:', errors);
 await browser.close();
