@@ -335,6 +335,27 @@ function monthsUntil(fromDate, deadline) {
   return Math.max(1, (b.y - a.y) * 12 + (b.m - a.m) + 1);
 }
 
+/** Ordem dos objetivos: prazo mais próximo primeiro; sem prazo no fim; empate por nome. */
+export function sortGoals(goals) {
+  return [...goals].sort((a, b) => (a.deadline ? 0 : 1) - (b.deadline ? 0 : 1)
+    || (a.deadline || '').localeCompare(b.deadline || '') || (a.name || '').localeCompare(b.name || ''));
+}
+
+/**
+ * Somatório dos objetivos: { count, target, saved, remaining, pct }.
+ * remaining soma o que falta em cada um (o que sobra num objetivo não abate a falta de outro);
+ * pct = parte das metas já coberta.
+ */
+export function goalsSummary(goals, entries, transactions = [], today = todayStr()) {
+  let target = 0, saved = 0, remaining = 0;
+  for (const g of goals) {
+    const p = goalProgress(g, entries, transactions, today);
+    target += p.target; saved += p.saved; remaining += p.remaining;
+  }
+  const pct = target > 0 ? Math.min(100, Math.max(0, Math.floor(((target - remaining) / target) * 100))) : 0;
+  return { count: goals.length, target, saved, remaining, pct };
+}
+
 /** Progresso: { saved, target, remaining, pct (0..100), done, perMonth, monthsLeft, late }. */
 export function goalProgress(goal, entries, transactions = [], today = todayStr()) {
   const saved = goalSaved(goal, entries, transactions);

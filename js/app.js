@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.9';
+const VERSION = '1.0.10';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -52,8 +52,8 @@ const cats = (type) => live(S.categories).filter((c) => c.type === type).sort((a
 
 // ---------- objetivos (auxiliares) ----------
 const goalProg = (g) => C.goalProgress(g, S.goal_entries, S.transactions, today());
-const activeGoals = () => live(S.goals).filter((g) => !g.archived)
-  .map((g) => ({ g, p: goalProg(g) })).sort((a, b) => a.p.done - b.p.done || a.g.name.localeCompare(b.g.name)).map((x) => x.g);
+// prazo mais próximo primeiro; sem prazo no fim (C.sortGoals)
+const activeGoals = () => C.sortGoals(live(S.goals).filter((g) => !g.archived));
 const fullDate = (d) => d.split('-').reverse().join('/');
 function goalRow(g) {
   const p = goalProg(g), color = g.color || '#0f766e';
@@ -462,7 +462,14 @@ function renderAccount(id) {
 function renderGoals() {
   const goals = activeGoals();
   const archived = live(S.goals).filter((g) => g.archived).sort((a, b) => a.name.localeCompare(b.name));
-  return `<div class="card"><h2>Seus objetivos ${eyeBtn()}</h2>
+  const sum = C.goalsSummary(goals, S.goal_entries, S.transactions, today());
+  const resumo = goals.length ? `<div class="card" id="goals-summary"><h2>Total dos objetivos ${eyeBtn()}</h2>
+    <div class="grid2">
+      <div class="stat"><div class="small muted">Já guardado</div><div class="v income" id="gs-saved">${brl(sum.saved)}</div></div>
+      <div class="stat"><div class="small muted">Soma das metas</div><div class="v" id="gs-target">${brl(sum.target)}</div></div></div>
+    <div class="bar" style="margin-top:10px"><i style="width:${sum.pct}%;background:var(--accent)"></i></div>
+    <div class="spread small muted" style="margin-top:4px"><span>${sum.pct}% das metas</span><span>Faltam ${brl(sum.remaining)}</span></div></div>` : '';
+  return `${resumo}<div class="card"><h2>Seus objetivos ${goals.length ? '' : eyeBtn()}</h2>
     ${goals.length ? `<ul class="list">${goals.map(goalRow).join('')}</ul>` : '<div class="empty">Nenhum objetivo ainda.</div>'}</div>
   ${archived.length ? `<div class="card"><h2>Arquivados</h2><ul class="list">${archived.map(goalRow).join('')}</ul></div>` : ''}
   <button class="btn block" data-action="new-goal">+ Novo objetivo</button>`;

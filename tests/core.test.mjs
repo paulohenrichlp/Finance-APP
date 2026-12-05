@@ -229,6 +229,27 @@ test('relatórios: pagamento de fatura não é despesa; compra no cartão é', (
   assert.deepEqual(evo.map((e) => e.ym), ['2026-10', '2026-11', '2026-12']);
 });
 
+test('objetivos: ordem por prazo (sem prazo no fim) e somatório', () => {
+  const goals = [
+    { id: 'g1', name: 'Carro', target_amount: 100000 },                        // sem prazo
+    { id: 'g2', name: 'Viagem', target_amount: 50000, deadline: '2027-06-30' },
+    { id: 'g3', name: 'Reserva', target_amount: 20000, deadline: '2027-01-31' },
+    { id: 'g4', name: 'Bike', target_amount: 30000 },                          // sem prazo
+    { id: 'g5', name: 'Curso', target_amount: 10000, deadline: '2027-01-31' }, // mesmo prazo: por nome
+  ];
+  assert.deepEqual(C.sortGoals(goals).map((g) => g.id), ['g5', 'g3', 'g2', 'g4', 'g1']);
+  assert.equal(goals[0].id, 'g1', 'não altera a lista original');
+  const e = (goal_id, kind, amount) => ({ id: goal_id + kind + amount, goal_id, kind, amount, date: '2026-12-01' });
+  const entries = [e('g2', 'deposit', 20000), e('g3', 'deposit', 25000), e('g1', 'deposit', 10000), e('g1', 'withdraw', 4000)];
+  const s = C.goalsSummary(goals, entries, [], '2026-12-05');
+  assert.equal(s.count, 5);
+  assert.equal(s.target, 210000);
+  assert.equal(s.saved, 51000, 'soma o que foi guardado, inclusive o excedente');
+  assert.equal(s.remaining, 94000 + 30000 + 30000 + 0 + 10000, 'falta por objetivo; excedente não abate outro');
+  assert.equal(s.pct, Math.floor(((210000 - 164000) / 210000) * 100));
+  assert.deepEqual(C.goalsSummary([], entries), { count: 0, target: 0, saved: 0, remaining: 0, pct: 0 });
+});
+
 test('compra no cartão conta no mês em que a fatura vence', () => {
   // card: fecha dia 5, vence dia 12 (mesmo mês); cardLate: fecha 28, vence 7 (mês seguinte)
   const buy = (c, date, amount, extra = {}) => ({ type: 'expense', amount, card_id: c.id, date, invoice_month: C.invoiceMonthFor(c, date), category_id: 'food', ...extra });

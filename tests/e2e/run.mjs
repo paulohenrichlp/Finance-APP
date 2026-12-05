@@ -398,5 +398,33 @@ const efeito = await page.evaluate(([a, b]) => { const { S, C } = window.__finan
   return [a, b].map((ym) => C.monthTotals(S.transactions, ym, S.cards).expense - C.monthTotals(sem, ym, S.cards).expense); }, [compra.ym, compra.date.slice(0, 7)]);
 assert.deepEqual(efeito, [12345, 0], 'a compra soma no mês do vencimento e nada no mês da compra');
 console.log('v1.0.9: ok (cartão no mês do vencimento)', { compra: compra.date, conta: compra.ym });
+// 18) v1.0.10: objetivos por prazo (sem prazo no fim) e resumo
+const novoObjetivo = async (nome, alvo, prazo) => {
+  await go('#/objetivos'); await page.click('[data-action=new-goal]');
+  await page.fill('#g-name', nome); await typeAmount('#g-target', alvo); if (prazo) await page.fill('#g-deadline', prazo);
+  await page.click('#g-save'); await page.waitForFunction(() => location.hash.startsWith('#/objetivo/'));
+};
+await novoObjetivo('Sem prazo', '300000');
+await novoObjetivo('Antes', '50000', '2027-01-31');
+await go('#/objetivos');
+const ordem = await page.locator('main .card:has(h2:has-text("Seus objetivos")) li .t').allTextContents();
+// com Supabase sem objetivos, o "Viagem" se perdeu no Sair (etapa 14); a ordem esperada vem dos que existem
+const esperadaObj = (await S()).goals.filter((g) => !g.deleted_at && !g.archived)
+  .sort((a, b) => (a.deadline ? 0 : 1) - (b.deadline ? 0 : 1) || (a.deadline || '').localeCompare(b.deadline || '') || a.name.localeCompare(b.name)).map((g) => g.name);
+assert.deepEqual(ordem, esperadaObj, 'prazo mais próximo primeiro, sem prazo no fim');
+assert.equal(ordem[0], 'Antes'); assert.equal(ordem.at(-1), 'Sem prazo');
+const resumo = await page.evaluate(() => { const { S, C } = window.__financas;
+  const gs = S.goals.filter((g) => !g.deleted_at && !g.archived);
+  const r = C.goalsSummary(gs, S.goal_entries, S.transactions);
+  return { saved: C.formatBRL(r.saved), target: C.formatBRL(r.target), tela: [document.querySelector('#gs-saved').textContent, document.querySelector('#gs-target').textContent] }; });
+const norm = (x) => x.replace(/\s/g, ' ');
+assert.deepEqual(resumo.tela.map(norm), [resumo.saved, resumo.target].map(norm), 'resumo bate com as regras');
+await shot('18-objetivos');
+await page.click('#goals-summary .eye-btn'); await page.waitForTimeout(100);
+assert.ok(!(await page.locator('#gs-saved').textContent()).includes(','), 'olho oculta o resumo');
+await page.click('#goals-summary .eye-btn');
+const homeOrdem = await (await go('#/inicio'), page.locator('main .card:has(h2:has-text("Objetivos")) li .t').allTextContents());
+assert.deepEqual(homeOrdem, ordem, 'mesma ordem no Início');
+console.log('v1.0.10: ok (objetivos por prazo e resumo)', resumo.tela);
 console.log('ERROS:', errors);
 await browser.close();
