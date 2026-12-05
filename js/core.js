@@ -240,10 +240,22 @@ export function projectedBalance({ accounts, cards, transactions, endDate, today
 // ---------- Relatórios ----------
 // Transferências e pagamentos de fatura NÃO contam como receita/despesa (a despesa já foi contada na compra).
 
-export function monthTotals(transactions, ym) {
+/**
+ * Mês em que o lançamento conta (regime de caixa): compra/estorno no cartão conta no mês
+ * em que a fatura vence, não no mês da compra. Sem o cartão (ou sem fatura), vale a data.
+ */
+export function txMonth(tx, cards = []) {
+  if (tx.card_id && tx.invoice_month && tx.type !== 'card_payment') {
+    const card = cards.find((c) => c.id === tx.card_id);
+    if (card) return monthOf(dueDate(card, tx.invoice_month));
+  }
+  return monthOf(tx.date);
+}
+
+export function monthTotals(transactions, ym, cards = []) {
   let income = 0, expense = 0;
   for (const tx of transactions) {
-    if (!alive(tx) || monthOf(tx.date) !== ym) continue;
+    if (!alive(tx) || txMonth(tx, cards) !== ym) continue;
     if (tx.type === 'income' && !tx.card_id) income += tx.amount;
     else if (tx.type === 'expense') expense += tx.amount;
     else if (tx.type === 'income' && tx.card_id) expense -= tx.amount; // estorno reduz despesa
@@ -251,10 +263,10 @@ export function monthTotals(transactions, ym) {
   return { income, expense, result: income - expense };
 }
 
-export function byCategory(transactions, ym, type = 'expense') {
+export function byCategory(transactions, ym, type = 'expense', cards = []) {
   const map = new Map();
   for (const tx of transactions) {
-    if (!alive(tx) || monthOf(tx.date) !== ym || tx.type !== type) continue;
+    if (!alive(tx) || txMonth(tx, cards) !== ym || tx.type !== type) continue;
     if (type === 'income' && tx.card_id) continue;
     const k = tx.category_id || null;
     map.set(k, (map.get(k) || 0) + tx.amount);
@@ -262,11 +274,11 @@ export function byCategory(transactions, ym, type = 'expense') {
   return [...map.entries()].map(([category_id, total]) => ({ category_id, total })).sort((a, b) => b.total - a.total);
 }
 
-export function monthlyEvolution(transactions, endYm, months = 6) {
+export function monthlyEvolution(transactions, endYm, months = 6, cards = []) {
   const out = [];
   for (let i = months - 1; i >= 0; i--) {
     const ym = addMonthsYm(endYm, -i);
-    out.push({ ym, ...monthTotals(transactions, ym) });
+    out.push({ ym, ...monthTotals(transactions, ym, cards) });
   }
   return out;
 }

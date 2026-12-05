@@ -89,6 +89,13 @@ await page.click('[data-tab=relatorios]'); await page.waitForTimeout(200); await
 
 // 7) editar e excluir com parcelas
 await page.click('[data-tab=lancamentos]');
+const goMonth = async (ym) => { // anda com as setas do mês até ym
+  const cur = await page.evaluate(() => window.__financas.ui.month);
+  const diff = (Number(ym.slice(0, 4)) - Number(cur.slice(0, 4))) * 12 + Number(ym.slice(5)) - Number(cur.slice(5));
+  for (let i = 0; i < Math.abs(diff); i++) { await page.click(`main [data-action=month][data-d="${diff > 0 ? 1 : -1}"]`); await page.waitForTimeout(80); }
+};
+const celYm = await page.evaluate(() => { const { S, C } = window.__financas; const t = S.transactions.find((x) => x.description === 'Celular' && !x.deleted_at); return C.txMonth(t, S.cards); });
+await goMonth(celYm);
 await page.click('li:has-text("Celular")');
 await page.click('#f-del'); await page.waitForSelector('text=excluídos');
 s = await S();
@@ -274,7 +281,9 @@ await page.waitForFunction(() => window.__financas.S.transactions.some((t) => t.
 const totalDepois = await page.evaluate(([c, y]) => window.__financas.C.invoiceSummary(c, y, window.__financas.S.transactions).total, [nuCard, invYm]);
 assert.equal(totalAntes - totalDepois, 5000, 'estorno reduz a fatura');
 assert.equal(await page.locator('main li:has-text("Estorno teste") .badge').first().textContent(), 'estorno');
-await go('#/lancamentos'); await page.click('[data-k=income]'); await page.waitForTimeout(100);
+await go('#/lancamentos');
+await goMonth(await page.evaluate(() => { const { S, C } = window.__financas; return C.txMonth(S.transactions.find((t) => t.description === 'Estorno teste'), S.cards); }));
+await page.click('[data-k=income]'); await page.waitForTimeout(100);
 assert.equal(await page.locator('main li:has-text("Estorno teste")').count(), 0, 'estorno fora do filtro Receitas');
 await page.click('[data-k=card]'); await page.waitForTimeout(100);
 assert.ok(await page.locator('main li:has-text("Estorno teste")').count() > 0, 'estorno no filtro Cartão');
@@ -362,5 +371,32 @@ await page.click('[data-action=apply-update]');
 await toastHas('App atualizado para a versão');
 assert.ok(await page.locator('#update-bar').isHidden(), 'aviso some depois de atualizar');
 console.log('v1.0.8: ok (aviso de versão nova)');
+// 17) v1.0.9: compra no cartão aparece no mês em que a fatura vence
+await go('#/lancamentos');
+const hoje = await page.evaluate(() => window.__financas.C.todayStr());
+const cartao = (await S()).cards.find((c) => !c.deleted_at);
+const dataFech = hoje.slice(0, 8) + String(cartao.closing_day).padStart(2, '0'); // no dia do fechamento: vai para a fatura seguinte
+await page.click('[data-k=card]'); await page.click('#btn-add');
+await typeAmount('#f-amount', '12345'); await page.fill('#f-desc', 'Compra fatura seguinte'); await page.fill('#f-date', dataFech);
+await page.click('#f-save'); await page.waitForFunction(() => window.__financas.S.transactions.some((t) => t.description === 'Compra fatura seguinte'));
+const compra = await page.evaluate(() => { const { S, C } = window.__financas; const t = S.transactions.find((x) => x.description === 'Compra fatura seguinte'); return { ym: C.txMonth(t, S.cards), date: t.date }; });
+assert.ok(compra.ym > compra.date.slice(0, 7), 'conta num mês depois da compra');
+await goMonth(compra.date.slice(0, 7)); await page.click('[data-k=expense]'); await page.waitForTimeout(100);
+assert.equal(await page.locator('main li:has-text("Compra fatura seguinte")').count(), 0, 'fora do mês da compra');
+await goMonth(compra.ym); await page.waitForTimeout(100);
+assert.equal(await page.locator('main li:has-text("Compra fatura seguinte")').count(), 1, 'no mês do vencimento');
+// filtro Despesas não mostra pagamento de fatura
+const pagamentosNaLista = await page.evaluate(() => [...document.querySelectorAll('main li[data-id]')]
+  .filter((li) => window.__financas.S.transactions.find((t) => t.id === li.dataset.id)?.type === 'card_payment').length);
+assert.equal(pagamentosNaLista, 0, 'pagamento de fatura fora de Despesas');
+// Despesas do Início batem com o mês do vencimento
+const esperado = await page.evaluate((ym) => { const { S, C } = window.__financas; return C.monthTotals(S.transactions, ym, S.cards).expense; }, compra.ym);
+await go('#/inicio'); await page.waitForTimeout(100);
+const despInicio = await page.locator('[data-action=home-list][data-k=expense] .v').textContent();
+assert.equal(despInicio.replace(/\s/g, ' '), await page.evaluate((v) => window.__financas.C.formatBRL(v), esperado).then((x) => x.replace(/\s/g, ' ')));
+const efeito = await page.evaluate(([a, b]) => { const { S, C } = window.__financas; const sem = S.transactions.filter((t) => t.description !== 'Compra fatura seguinte');
+  return [a, b].map((ym) => C.monthTotals(S.transactions, ym, S.cards).expense - C.monthTotals(sem, ym, S.cards).expense); }, [compra.ym, compra.date.slice(0, 7)]);
+assert.deepEqual(efeito, [12345, 0], 'a compra soma no mês do vencimento e nada no mês da compra');
+console.log('v1.0.9: ok (cartão no mês do vencimento)', { compra: compra.date, conta: compra.ym });
 console.log('ERROS:', errors);
 await browser.close();

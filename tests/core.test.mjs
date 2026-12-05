@@ -229,6 +229,29 @@ test('relatórios: pagamento de fatura não é despesa; compra no cartão é', (
   assert.deepEqual(evo.map((e) => e.ym), ['2026-10', '2026-11', '2026-12']);
 });
 
+test('compra no cartão conta no mês em que a fatura vence', () => {
+  // card: fecha dia 5, vence dia 12 (mesmo mês); cardLate: fecha 28, vence 7 (mês seguinte)
+  const buy = (c, date, amount, extra = {}) => ({ type: 'expense', amount, card_id: c.id, date, invoice_month: C.invoiceMonthFor(c, date), category_id: 'food', ...extra });
+  const txs = [
+    buy(card, '2026-12-03', 1000),            // fatura 2026-12, vence 12/12 → dezembro
+    buy(card, '2026-12-20', 2000),            // fatura 2027-01, vence 12/01 → janeiro
+    buy(cardLate, '2026-12-10', 4000),        // fatura 2026-12, vence 07/01 → janeiro
+    { ...buy(card, '2026-12-21', 500), type: 'income' }, // estorno: segue a fatura → janeiro
+    { type: 'expense', amount: 300, account_id: 'a1', category_id: 'fun', date: '2026-12-15' },
+    { type: 'card_payment', amount: 1000, account_id: 'a1', card_id: 'c1', invoice_month: '2026-12', date: '2026-12-12' },
+  ];
+  const cards = [card, cardLate];
+  assert.equal(C.txMonth(txs[0], cards), '2026-12');
+  assert.equal(C.txMonth(txs[1], cards), '2027-01');
+  assert.equal(C.txMonth(txs[2], cards), '2027-01');
+  assert.equal(C.txMonth(txs[5], cards), '2026-12', 'pagamento usa a própria data');
+  assert.equal(C.txMonth(txs[1], []), '2026-12', 'sem o cartão, vale a data da compra');
+  assert.deepEqual(C.monthTotals(txs, '2026-12', cards), { income: 0, expense: 1300, result: -1300 });
+  assert.deepEqual(C.monthTotals(txs, '2027-01', cards), { income: 0, expense: 5500, result: -5500 });
+  assert.deepEqual(C.byCategory(txs, '2027-01', 'expense', cards), [{ category_id: 'food', total: 6000 }]);
+  assert.deepEqual(C.monthlyEvolution(txs, '2027-01', 2, cards).map((e) => e.expense), [1300, 5500]);
+});
+
 test('CSV com ponto e vírgula e aspas', () => {
   const csv = C.toCSV(
     [{ type: 'expense', amount: 123456, date: '2026-12-01', description: 'Pão; leite "integral"', account_id: 'a1', paid: true }],

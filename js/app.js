@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.8';
+const VERSION = '1.0.9';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -232,7 +232,7 @@ function bars(evo) {
 }
 
 function categoryBreakdown(ym, type, limit = 99) {
-  const rows = C.byCategory(S.transactions, ym, type);
+  const rows = C.byCategory(S.transactions, ym, type, S.cards);
   const total = rows.reduce((s, r) => s + r.total, 0);
   const items = rows.map((r) => { const c = catOf(r.category_id); return { ...r, name: c.name, icon: c.icon, color: c.color || '#9aa0a6', value: r.total }; });
   let shown = items.slice(0, limit);
@@ -293,7 +293,7 @@ function renderHome() {
   const accs = activeAccounts();
   const balances = accs.map((a) => ({ a, bal: C.accountBalance(a, S.transactions) }));
   const proj = C.projectedBalance({ accounts: accs, cards: activeCards(), transactions: live(S.transactions), endDate: C.monthEnd(ym), today: today() });
-  const mt = C.monthTotals(S.transactions, ym);
+  const mt = C.monthTotals(S.transactions, ym, S.cards);
   const showProj = ym >= cur;
   const parts = [proj.toReceive && `a receber +${brl(proj.toReceive)}`, proj.toPay && `contas −${brl(proj.toPay)}`, proj.invoices && `faturas −${brl(proj.invoices)}`].filter(Boolean);
 
@@ -353,10 +353,11 @@ function renderHome() {
 
 function renderTransactions() {
   const q = ui.search.trim().toLowerCase();
-  let txs = live(S.transactions).filter((t) => C.monthOf(t.date) === ui.month);
+  // compra no cartão aparece no mês em que a fatura vence (C.txMonth)
+  let txs = live(S.transactions).filter((t) => C.txMonth(t, S.cards) === ui.month);
   const f = ui.txFilter;
   if (f === 'income') txs = txs.filter((t) => t.type === 'income' && !t.card_id); // estorno fica só no cartão
-  if (f === 'expense') txs = txs.filter((t) => t.type === 'expense' || t.type === 'card_payment');
+  if (f === 'expense') txs = txs.filter((t) => t.type === 'expense'); // pagamento de fatura fica fora: as compras já são a despesa
   if (f === 'card') txs = txs.filter((t) => t.card_id && t.type !== 'card_payment');
   if (f === 'transfer') txs = txs.filter((t) => t.type === 'transfer');
   if (f === 'pending') txs = txs.filter((t) => !t.paid && !t.card_id);
@@ -365,7 +366,7 @@ function renderTransactions() {
   txs.sort((a, b) => b.date.localeCompare(a.date) || (b.created_at || '').localeCompare(a.created_at || ''));
   const groups = new Map();
   for (const t of txs) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
-  const mt = C.monthTotals(S.transactions, ui.month);
+  const mt = C.monthTotals(S.transactions, ui.month, S.cards);
   const chip = (k, l) => `<button class="chip ${ui.txFilter === k ? 'on' : ''}" data-action="tx-filter" data-k="${k}">${l}</button>`;
 
   return `${monthNav()}
@@ -504,7 +505,7 @@ function renderGoal(id) {
 function renderReports() {
   const type = ui.reportType;
   const br = categoryBreakdown(ui.month, type);
-  const evo = C.monthlyEvolution(S.transactions, ui.month, 6);
+  const evo = C.monthlyEvolution(S.transactions, ui.month, 6, S.cards);
   return `${monthNav()}
   <div class="seg"><button class="${type === 'expense' ? 'on' : ''}" data-action="report-type" data-k="expense">Despesas</button>
     <button class="${type === 'income' ? 'on' : ''}" data-action="report-type" data-k="income">Receitas</button></div>
@@ -1086,7 +1087,7 @@ const actions = {
   'new-category': () => categoryForm(),
   'edit-category': (d) => categoryForm(byId('categories', d.id)),
   'export-csv': (d) => {
-    const rows = d.scope === 'month' ? S.transactions.filter((t) => C.monthOf(t.date) === ui.month) : S.transactions;
+    const rows = d.scope === 'month' ? S.transactions.filter((t) => C.txMonth(t, S.cards) === ui.month) : S.transactions;
     const csv = '﻿' + C.toCSV(rows, { card: cardName, account: accName, category: (id) => (id ? catOf(id).name : '') });
     shareOrDownload(`financas-${d.scope === 'month' ? ui.month : 'completo'}.csv`, csv, 'text/csv;charset=utf-8');
   },
@@ -1216,4 +1217,4 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
 })();
 
 // Exposto para testes automatizados
-window.__financas = { S, C };
+window.__financas = { S, C, ui };
