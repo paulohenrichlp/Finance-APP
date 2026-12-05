@@ -5,7 +5,7 @@ const page = await ctx.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-page.on('dialog', (d) => d.accept());
+let lastDialog = ''; page.on('dialog', (d) => { lastDialog = d.message(); d.accept(); });
 const shot = (n) => page.screenshot({ path: `/tmp/${n}.png` });
 const sel = async (s) => page.locator(s).first();
 // Zera o campo direto: o app move o cursor para o fim ao focar, o que faz o fill() do Playwright acrescentar em vez de trocar.
@@ -300,5 +300,35 @@ else {
   assert.ok(dot1.includes('pending'), 'fica pendente até rodar o SQL');
   console.log('v1.0.4: ok (Supabase sem coluna de cor)', { dot: dot1 });
 }
+// 14) v1.0.7: Sair apaga o aparelho; entrar de novo traz da nuvem; outro usuário não herda nada
+const serverTx = async () => (await (await fetch('http://localhost:5600/__db')).json()).transactions.length;
+const txAntes = (await S()).transactions.length;
+await go('#/ajustes'); await page.click('[data-action=logout]');
+await page.waitForFunction(() => !window.__financas.S.transactions.length && !window.__financas.S.accounts.length);
+assert.ok(await page.locator('#login-form').count(), 'volta para o login');
+assert.equal(await page.evaluate(() => localStorage.getItem('financas.onboarded')), null, 'aparelho zerado');
+const avisou = /se perde/.test(lastDialog);
+await page.fill('input[name=email]', 'eu@x.com'); await page.fill('input[name=password]', 'senha123');
+await page.click('text=Entrar e sincronizar'); await page.waitForSelector('text=Saldo atual');
+await page.waitForFunction((n) => window.__financas.S.transactions.length > 0, txAntes);
+const txDepois = (await S()).transactions.length;
+assert.ok(avisou ? txDepois <= txAntes : txDepois === txAntes, 'dados voltam da nuvem');
+// aparelho de outra pessoa (sessão antiga encerrada sem apagar): nada local sobe para esta conta
+const nServer = await serverTx();
+await page.evaluate(() => { localStorage.setItem('financas.owner', 'outra-pessoa'); localStorage.removeItem('financas.session'); });
+await page.evaluate(async () => {
+  const req = indexedDB.open('financas');
+  const db = await new Promise((res) => { req.onsuccess = () => res(req.result); });
+  const tx = db.transaction('transactions', 'readwrite');
+  tx.objectStore('transactions').put({ id: 'alheio-1', type: 'expense', amount: 999, date: '2026-12-01', description: 'De outra pessoa', paid: true, account_id: null, _dirty: 1 });
+  await new Promise((res) => { tx.oncomplete = res; });
+});
+await page.reload(); await go('#/ajustes');
+await page.fill('input[name=email]', 'eu@x.com'); await page.fill('input[name=password]', 'senha123');
+await page.click('text=Entrar e sincronizar'); await page.waitForSelector('text=Saldo atual'); await page.waitForTimeout(500);
+assert.ok(!(await S()).transactions.some((t) => t.id === 'alheio-1'), 'dado de outra pessoa apagado do aparelho');
+assert.equal(await serverTx(), nServer, 'nada de outra pessoa subiu');
+assert.equal(await page.evaluate(() => localStorage.getItem('financas.owner')), 'user-1');
+console.log('v1.0.7: ok (sair apaga o aparelho)', { avisouPendentes: avisou });
 console.log('ERROS:', errors);
 await browser.close();

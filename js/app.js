@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.6';
+const VERSION = '1.0.7';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -142,6 +142,19 @@ async function runSync({ manual = false } = {}) {
     if (!Sync.getSession()) render();
   }
 }
+
+// ---------- troca de usuário ----------
+// Dono dos dados deste aparelho: ao entrar com outro usuário, nada do anterior pode aparecer nem subir.
+const OWNER_KEY = 'financas.owner';
+async function wipeDevice() {
+  await DB.clearAll();
+  for (const k of ['financas.onboarded', 'financas.lastSource', 'financas.lastGoalSource', HIDE_KEY, ORDER_KEY, OWNER_KEY]) {
+    try { localStorage.removeItem(k); } catch {}
+  }
+  Object.assign(ui, { month: C.monthOf(today()), txFilter: 'all', search: '', reportType: 'expense', hide: false });
+  await loadAll();
+}
+const pendingCount = () => DB.TABLES.reduce((n, t) => n + S[t].filter((x) => x._dirty).length, 0);
 
 // ---------- folha inferior (modal) ----------
 function openSheet(title, html, mount) {
@@ -1082,7 +1095,14 @@ const actions = {
     shareOrDownload(`financas-backup-${today()}.json`, JSON.stringify(data, null, 1), 'application/json');
   },
   'sync-now': () => runSync({ manual: true }).then(render),
-  logout: () => { if (confirm('Sair da nuvem? Os dados continuam neste aparelho.')) { Sync.signOut(); updateDot(); render(); } },
+  logout: async () => {
+    await runSync(); // tenta enviar o que falta antes de apagar
+    const n = pendingCount();
+    const msg = n ? `${n} ${n === 1 ? 'alteração ainda não foi enviada' : 'alterações ainda não foram enviadas'} para a nuvem (sem internet?). Se sair agora, ${n === 1 ? 'ela se perde' : 'elas se perdem'}. Sair mesmo assim?`
+      : 'Sair? Os dados serão apagados deste aparelho. Ao entrar de novo, eles voltam da nuvem.';
+    if (!confirm(msg)) return;
+    Sync.signOut(); await wipeDevice(); updateDot(); location.hash = '#/ajustes'; render();
+  },
   'reset-cfg': () => { Sync.setConfig(null); render(); },
   'start-local': async () => { await seedDefaults(); localStorage.setItem('financas.onboarded', '1'); location.hash = '#/inicio'; render(); },
   'start-cloud': () => { location.hash = '#/ajustes'; },
@@ -1118,7 +1138,10 @@ document.addEventListener('submit', async (e) => {
     } else if (e.target.id === 'login-form') {
       const btn = e.target.querySelector('button'); btn.disabled = true; btn.textContent = 'Entrando…';
       await Sync.signIn(String(fd.get('email')).trim(), String(fd.get('password')));
-      await Sync.markAllDirty(); // envia o que já existia neste aparelho
+      const uid = Sync.getSession()?.user_id, owner = localStorage.getItem(OWNER_KEY);
+      if (owner && uid && owner !== uid) await wipeDevice(); // dados de outro usuário não sobem para esta conta
+      if (uid) localStorage.setItem(OWNER_KEY, uid);
+      await Sync.markAllDirty(); // envia o que já existia neste aparelho (uso sem nuvem antes de conectar)
       await loadAll();
       await runSync({ manual: true });
       if (!onboarded()) { await seedDefaults(); localStorage.setItem('financas.onboarded', '1'); }
@@ -1149,6 +1172,8 @@ document.addEventListener('visibilitychange', () => { if (document.visibilitySta
   try {
     if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
     await loadAll();
+    const ses = Sync.getSession(); // aparelhos que já estavam conectados antes do controle de dono
+    if (ses?.user_id && !localStorage.getItem(OWNER_KEY)) localStorage.setItem(OWNER_KEY, ses.user_id);
     render(); updateDot();
     runSync();
     setInterval(() => runSync(), 5 * 60 * 1000);
