@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.5';
+const VERSION = '1.0.6';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -342,7 +342,7 @@ function renderTransactions() {
   const q = ui.search.trim().toLowerCase();
   let txs = live(S.transactions).filter((t) => C.monthOf(t.date) === ui.month);
   const f = ui.txFilter;
-  if (f === 'income') txs = txs.filter((t) => t.type === 'income');
+  if (f === 'income') txs = txs.filter((t) => t.type === 'income' && !t.card_id); // estorno fica só no cartão
   if (f === 'expense') txs = txs.filter((t) => t.type === 'expense' || t.type === 'card_payment');
   if (f === 'card') txs = txs.filter((t) => t.card_id && t.type !== 'card_payment');
   if (f === 'transfer') txs = txs.filter((t) => t.type === 'transfer');
@@ -643,17 +643,18 @@ function txForm(existing, preset = {}) {
   // Receita só cai no cartão (estorno) se isso foi pedido; o último cartão usado não vale para receitas.
   const accountForIncome = () => { if (!editing && f.type === 'income' && !pre.source && f.source?.startsWith('card:')) f.source = defaultAcc; };
   accountForIncome();
+  // Estorno (receita no cartão) só nasce pelo botão "Lançar estorno" da fatura; Receita comum não oferece cartões.
+  const refund = f.type === 'income' && !!f.source?.startsWith('card:') && (editing || !!pre.source?.startsWith('card:'));
 
   const sourceOptions = () => {
+    const cardOpts = () => activeCards().map((x) => `<option value="card:${x.id}">💳 ${esc(x.name)}</option>`).join('');
+    if (refund) return cardOpts();
     const a = activeAccounts().map((x) => `<option value="acc:${x.id}">🏦 ${esc(x.name)}</option>`).join('');
-    // Receita no cartão = estorno (reduz a fatura e as despesas do mês)
-    const c = f.type === 'expense' || f.type === 'income'
-      ? activeCards().map((x) => `<option value="card:${x.id}">💳 ${esc(x.name)}${f.type === 'income' ? ' (estorno)' : ''}</option>`).join('') : '';
-    return a + c;
+    return a + (f.type === 'expense' ? cardOpts() : '');
   };
 
   const html = `
-    ${editing ? '' : `<div class="seg" id="f-type">
+    ${editing || refund ? '' : `<div class="seg" id="f-type">
       <button type="button" data-t="expense">Despesa</button><button type="button" data-t="income">Receita</button><button type="button" data-t="transfer">Transferência</button></div>`}
     <input class="amount-input" id="f-amount" inputmode="numeric" autocomplete="off" aria-label="Valor" data-cents="${f.amount || 0}">
     <div id="f-cat-wrap" class="field"><label>Categoria</label><div class="cat-grid" id="f-cats"></div></div>
@@ -671,7 +672,7 @@ function txForm(existing, preset = {}) {
     <div class="actions"><button class="btn block" id="f-save">Salvar</button>
       ${editing ? '<button class="btn danger block" id="f-del">Excluir</button>' : ''}</div>`;
 
-  openSheet(editing ? 'Editar lançamento' : 'Novo lançamento', html, (sh) => {
+  openSheet(refund ? (editing ? 'Editar estorno' : 'Estorno no cartão') : editing ? 'Editar lançamento' : 'Novo lançamento', html, (sh) => {
     const amt = $('#f-amount', sh);
     bindAmount(amt);
     const refresh = () => {

@@ -58,7 +58,7 @@ O ponto ao lado da engrenagem mostra a sincronização: verde = em dia, amarelo 
 - **Olho** (ao lado de "Saldo atual"): esconde todos os valores do app. O app reabre do jeito que você deixou.
 - **Início**: o topo mostra o mês; as setas ‹ › trocam o mês e tocar no nome volta para o mês atual. O **Saldo atual** só muda com lançamentos já pagos/recebidos. O **Previsto no fim do mês** desconta as contas pendentes e as faturas que vencem até o fim do mês exibido (atrasadas incluídas) e soma o que falta receber. A ordem dos painéis se muda em Ajustes ⚙️.
 - **Contas**: tocar numa conta no Início abre os lançamentos dela no mês; o botão **Editar** fica lá dentro (nome, tipo, saldo inicial e cor do ícone). Contas novas se criam em Ajustes ⚙️.
-- **Estorno no cartão**: na tela da fatura, toque em **Lançar estorno** (ou, no +, escolha Receita e um cartão "(estorno)"). Ele reduz a fatura e as despesas do mês.
+- **Estorno no cartão**: na tela da fatura, toque em **Lançar estorno**. Ele reduz a fatura e as despesas do mês e aparece só nos lançamentos do cartão (fatura e filtro Cartão), nunca em Receitas.
 - **Exclusão** é sempre lógica (fica marcada e é sincronizada).
 - **Sincronização**: o iPhone é a fonte primária. Quando o mesmo registro é alterado em dois lugares, vale a alteração mais recente.
 
