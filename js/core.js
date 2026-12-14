@@ -116,7 +116,20 @@ export function invoiceDateFor(card, ym, today = todayStr()) {
  * base: { type, amount, date, description, category_id, account_id, card_id, ... }
  * opts: { installments = 1, repeatMonths = 1, card, newId, today }
  */
-export function buildTransactions(base, { installments = 1, repeatMonths = 1, card = null, newId, today }) {
+/**
+ * Faturas que podem ser escolhidas num lançamento no cartão: as duas anteriores, a da data
+ * (padrão) e a seguinte; mais a fatura atual do lançamento, se estiver fora disso (edição).
+ * Cada item: { ym, closing, due, isDefault, isOpen } — isOpen = fatura aberta hoje.
+ */
+export function invoiceChoices(card, date, current = null, today = todayStr()) {
+  const base = invoiceMonthFor(card, date), open = invoiceMonthFor(card, today);
+  const set = new Set([-2, -1, 0, 1].map((i) => addMonthsYm(base, i)));
+  if (current) set.add(current);
+  return [...set].sort().map((ym) => ({ ym, closing: closingDate(card, ym), due: dueDate(card, ym), isDefault: ym === base, isOpen: ym === open }));
+}
+
+// invoiceMonth (opcional): fatura escolhida à mão para o 1º lançamento; os seguintes vão nas faturas seguintes.
+export function buildTransactions(base, { installments = 1, repeatMonths = 1, card = null, newId, today, invoiceMonth = null }) {
   if (!Number.isInteger(base.amount) || base.amount <= 0) throw new Error('Informe um valor maior que zero');
   const t = today ?? todayStr();
   const out = [];
@@ -124,7 +137,7 @@ export function buildTransactions(base, { installments = 1, repeatMonths = 1, ca
     if (!card) throw new Error('Parcelamento só no cartão');
     const parts = splitCents(base.amount, installments);
     const group = newId();
-    const firstInvoice = invoiceMonthFor(card, base.date);
+    const firstInvoice = invoiceMonth || invoiceMonthFor(card, base.date);
     parts.forEach((amount, i) => {
       out.push({
         ...base, id: newId(), amount,
@@ -141,7 +154,7 @@ export function buildTransactions(base, { installments = 1, repeatMonths = 1, ca
   for (let i = 0; i < n; i++) {
     const date = addMonthsDate(base.date, i);
     const tx = { ...base, id: newId(), date, recurrence_group: group };
-    if (card) { tx.invoice_month = invoiceMonthFor(card, date); tx.paid = true; }
+    if (card) { tx.invoice_month = invoiceMonth ? addMonthsYm(invoiceMonth, i) : invoiceMonthFor(card, date); tx.paid = true; }
     else if (base.paid === undefined || i > 0) tx.paid = date <= t;
     out.push(tx);
   }

@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.10';
+const VERSION = '1.0.11';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -627,7 +627,7 @@ function txPreset() {
     const c = activeCards().find((x) => x.id === args[0]);
     if (!c) return {};
     const ym = args[1] || C.invoiceMonthFor(c, today());
-    return { type: 'expense', source: 'card:' + c.id, date: C.invoiceDateFor(c, ym, today()) };
+    return { type: 'expense', source: 'card:' + c.id, date: C.invoiceDateFor(c, ym, today()), invoice_month: ym };
   }
   if (name === 'conta') {
     const a = activeAccounts().find((x) => x.id === args[0]);
@@ -662,6 +662,9 @@ function txForm(existing, preset = {}) {
     ...pre,
   };
   if (accountOnly && !f.source?.startsWith('acc:')) f.source = defaultAcc;
+  // Fatura: segue a data até a pessoa escolher outra (ou vir escolhida da tela da fatura / do lançamento editado).
+  const autoInv = () => { const cd = f.source?.startsWith('card:') && byId('cards', f.source.slice(5)); return cd ? C.invoiceMonthFor(cd, f.date) : null; };
+  let invManual = editing ? !!existing.invoice_month && existing.invoice_month !== autoInv() : !!pre.invoice_month;
   // Receita só cai no cartão (estorno) se isso foi pedido; o último cartão usado não vale para receitas.
   const accountForIncome = () => { if (!editing && f.type === 'income' && !pre.source && f.source?.startsWith('card:')) f.source = defaultAcc; };
   accountForIncome();
@@ -682,6 +685,7 @@ function txForm(existing, preset = {}) {
     <div id="f-cat-wrap" class="field"><label>Categoria</label><div class="cat-grid" id="f-cats"></div></div>
     <div class="field"><label>Descrição</label><input id="f-desc" value="${esc(f.description)}" placeholder="Opcional" maxlength="120"></div>
     <div id="f-src-wrap" class="field"><label id="f-src-label">Pago com</label><select id="f-src"></select></div>
+    <div id="f-inv-wrap" class="field hidden"><label>Fatura</label><select id="f-inv"></select></div>
     <div id="f-to-wrap" class="field"><label>Para a conta</label><select id="f-to">${activeAccounts().map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></div>
     <div class="field"><label>Data</label><input id="f-date" type="date" value="${f.date}" required>
       <div class="quick"><button type="button" class="chip" data-q="0">Hoje</button><button type="button" class="chip" data-q="-1">Ontem</button></div></div>
@@ -715,6 +719,19 @@ function txForm(existing, preset = {}) {
       }
       const isCard = f.source?.startsWith('card:');
       if (f.type === 'income' && isCard) $('#f-src-label', sh).textContent = 'Estorno no cartão';
+      // escolha da fatura (anteriores, a da data e a seguinte)
+      const invCard = isCard && !isT ? byId('cards', f.source.slice(5)) : null;
+      $('#f-inv-wrap', sh).classList.toggle('hidden', !invCard);
+      if (invCard) {
+        const choices = C.invoiceChoices(invCard, dateIn.value || today(), editing && existing.card_id === invCard.id ? existing.invoice_month : null, today());
+        if (!invManual || !choices.some((x) => x.ym === f.invoice_month)) { f.invoice_month = choices.find((x) => x.isDefault).ym; invManual = false; }
+        const ddmm = (d) => d.slice(8) + '/' + d.slice(5, 7);
+        $('#f-inv', sh).innerHTML = choices.map((x) => {
+          const paga = C.invoiceSummary(invCard, x.ym, S.transactions).status === 'paga';
+          return `<option value="${x.ym}">${cap(monthLabel(x.ym))} · vence ${ddmm(x.due)}${x.isOpen ? ' · atual' : ''}${paga ? ' · paga' : ''}</option>`;
+        }).join('');
+        $('#f-inv', sh).value = f.invoice_month;
+      }
       $('#f-paid-wrap', sh).classList.toggle('hidden', isCard);
       $('#f-paid-label', sh).textContent = f.type === 'income' ? 'Já foi recebido' : 'Já foi pago';
       const inst = $('#f-inst-wrap', sh), rep = $('#f-rep-wrap', sh);
@@ -736,11 +753,12 @@ function txForm(existing, preset = {}) {
       const b = e.target.closest('button'); if (!b) return;
       f.category_id = b.dataset.id; refresh();
     });
-    $('#f-src', sh).addEventListener('change', (e) => { f.source = e.target.value; refresh(); });
+    $('#f-src', sh).addEventListener('change', (e) => { f.source = e.target.value; invManual = false; refresh(); });
+    $('#f-inv', sh).addEventListener('change', (e) => { f.invoice_month = e.target.value; invManual = true; });
     $('#f-to', sh).addEventListener('change', (e) => { f.to_account_id = e.target.value; });
     $('#f-inst', sh)?.addEventListener('change', refresh);
     const dateIn = $('#f-date', sh);
-    const syncPaid = () => { if (!editing) $('#f-paid', sh).checked = dateIn.value <= today(); };
+    const syncPaid = () => { if (!editing) $('#f-paid', sh).checked = dateIn.value <= today(); f.date = dateIn.value; refresh(); };
     dateIn.addEventListener('change', syncPaid);
     sh.querySelectorAll('[data-q]').forEach((b) => b.addEventListener('click', () => {
       const d = new Date(); d.setDate(d.getDate() + Number(b.dataset.q)); dateIn.value = C.todayStr(d); syncPaid();
@@ -770,13 +788,13 @@ function txForm(existing, preset = {}) {
         };
         if (editing) {
           const upd = { ...existing, ...fields };
-          if (card && !(existing.installment_total > 1)) upd.invoice_month = C.invoiceMonthFor(card, date);
+          if (card) upd.invoice_month = f.invoice_month || C.invoiceMonthFor(card, date);
           if (!card) upd.invoice_month = null;
           await save('transactions', [upd]);
           toast('Lançamento atualizado');
         } else {
           const installments = Number($('#f-inst', sh).value), repeatMonths = Number($('#f-rep', sh).value);
-          const rows = C.buildTransactions(fields, { installments, repeatMonths: installments > 1 ? 1 : repeatMonths, card, newId: uuid, today: today() });
+          const rows = C.buildTransactions(fields, { installments, repeatMonths: installments > 1 ? 1 : repeatMonths, card, newId: uuid, today: today(), invoiceMonth: card ? f.invoice_month : null });
           await save('transactions', rows);
           localStorage.setItem('financas.lastSource', f.source);
           toast(rows.length > 1 ? `${rows.length} lançamentos criados` : 'Lançamento salvo');
@@ -889,6 +907,7 @@ function cardForm(card) {
       if (card && card.closing_day !== cl) {
         for (const t of live(S.transactions)) {
           if (t.card_id !== card.id || t.type === 'card_payment' || t.installment_total > 1) continue;
+          if (t.invoice_month !== C.invoiceMonthFor(card, t.date)) continue; // fatura escolhida à mão: fica onde está
           const nm = C.invoiceMonthFor(upd, t.date);
           if (nm !== t.invoice_month && C.invoiceSummary(card, t.invoice_month, S.transactions).status !== 'paga') rows.push({ ...t, invoice_month: nm });
         }
@@ -1081,7 +1100,7 @@ const actions = {
     try { localStorage.setItem(ORDER_KEY, JSON.stringify(order)); } catch {}
     render();
   },
-  'new-refund': (d) => { const c = byId('cards', d.card); if (c) txForm(null, { type: 'income', source: 'card:' + c.id, date: C.invoiceDateFor(c, d.ym, today()) }); },
+  'new-refund': (d) => { const c = byId('cards', d.card); if (c) txForm(null, { type: 'income', source: 'card:' + c.id, date: C.invoiceDateFor(c, d.ym, today()), invoice_month: d.ym }); },
   'report-type': (d) => { ui.reportType = d.k; render(); },
   'cat-drill': (d) => { ui.search = d.id ? catOf(d.id).name : ''; ui.txFilter = ui.reportType; location.hash = '#/lancamentos'; },
   'edit-tx': (d) => { const t = byId('transactions', d.id); if (t) txForm(t); },

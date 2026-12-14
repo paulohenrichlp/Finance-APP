@@ -426,5 +426,58 @@ await page.click('#goals-summary .eye-btn');
 const homeOrdem = await (await go('#/inicio'), page.locator('main .card:has(h2:has-text("Objetivos")) li .t').allTextContents());
 assert.deepEqual(homeOrdem, ordem, 'mesma ordem no Início');
 console.log('v1.0.10: ok (objetivos por prazo e resumo)', resumo.tela);
+// 19) v1.0.11: escolher a fatura no lançamento do cartão
+const cardF = (await S()).cards.find((c) => !c.deleted_at);
+const invOf = (d) => page.evaluate(([c, d]) => window.__financas.C.invoiceMonthFor(c, d), [cardF, d]);
+const addYm = (ym, n) => page.evaluate(([y, n]) => window.__financas.C.addMonthsYm(y, n), [ym, n]);
+const hojeF = await page.evaluate(() => window.__financas.C.todayStr());
+const padrao = await invOf(hojeF);
+await go('#/lancamentos'); await page.click('[data-k=card]'); await page.click('#btn-add');
+assert.ok(await page.locator('#f-inv-wrap').isVisible(), 'seletor de fatura aparece no cartão');
+const opcoes = await page.locator('#f-inv option').evaluateAll((os) => os.map((o) => o.value));
+assert.deepEqual(opcoes, [await addYm(padrao, -2), await addYm(padrao, -1), padrao, await addYm(padrao, 1)], 'duas anteriores, a atual e a próxima');
+assert.equal(await page.inputValue('#f-inv'), padrao, 'padrão: a fatura da data');
+assert.ok((await page.locator('#f-inv option:checked').textContent()).includes('atual'));
+// a fatura acompanha a data enquanto não for escolhida à mão
+const umMesAntes = await page.evaluate((d) => window.__financas.C.addMonthsDate(d, -1), hojeF);
+await page.fill('#f-date', umMesAntes); await page.dispatchEvent('#f-date', 'change');
+assert.equal(await page.inputValue('#f-inv'), await invOf(umMesAntes), 'muda com a data');
+await page.fill('#f-date', hojeF); await page.dispatchEvent('#f-date', 'change');
+// escolha à mão: a anterior; mudar a data não desfaz
+const anterior = await addYm(padrao, -1);
+await page.selectOption('#f-inv', anterior);
+await page.fill('#f-date', hojeF); await page.dispatchEvent('#f-date', 'change');
+assert.equal(await page.inputValue('#f-inv'), anterior, 'escolha à mão se mantém');
+await typeAmount('#f-amount', '7000'); await page.fill('#f-desc', 'Fatura escolhida'); await page.click('#f-save');
+await page.waitForFunction(() => window.__financas.S.transactions.some((t) => t.description === 'Fatura escolhida'));
+let txF = (await S()).transactions.find((t) => t.description === 'Fatura escolhida');
+assert.equal(txF.invoice_month, anterior, 'salvou na fatura escolhida');
+assert.equal(txF.date, hojeF, 'data da compra não muda');
+// parcelado: 1ª na escolhida, seguintes nas seguintes
+await go('#/lancamentos'); await page.click('[data-k=card]'); await page.click('#btn-add');
+await page.selectOption('#f-inv', anterior); await page.selectOption('#f-inst', '2');
+await typeAmount('#f-amount', '4000'); await page.fill('#f-desc', 'Parcelado escolhido'); await page.click('#f-save');
+await page.waitForFunction(() => window.__financas.S.transactions.filter((t) => t.description === 'Parcelado escolhido').length === 2);
+const parc = (await S()).transactions.filter((t) => t.description === 'Parcelado escolhido').sort((a, b) => a.installment_no - b.installment_no).map((t) => t.invoice_month);
+assert.deepEqual(parc, [anterior, padrao], 'parcelas seguem a partir da escolhida');
+// "+" na tela de uma fatura já vem com ela escolhida
+const proxima = await addYm(padrao, 1);
+await go(`#/fatura/${cardF.id}/${proxima}`); await page.click('#btn-add');
+assert.equal(await page.inputValue('#f-inv'), proxima, '+ na fatura escolhe a fatura');
+await page.click('#sheet [data-action=close-sheet]'); await page.waitForTimeout(300);
+// edição: mostra a fatura do lançamento e permite trocar
+await go(`#/fatura/${cardF.id}/${anterior}`);
+await page.click('main li:has-text("Fatura escolhida")');
+assert.equal(await page.inputValue('#f-inv'), anterior, 'edição mostra a fatura atual do lançamento');
+await page.selectOption('#f-inv', padrao); await page.click('#f-save');
+await page.waitForFunction((ym) => window.__financas.S.transactions.find((t) => t.description === 'Fatura escolhida')?.invoice_month === ym, padrao);
+// mudar o fechamento do cartão não mexe na compra com fatura escolhida à mão
+await go(`#/fatura/${cardF.id}/${padrao}`); await page.click('main li:has-text("Fatura escolhida")');
+await page.selectOption('#f-inv', anterior); await page.click('#f-save');
+await page.waitForFunction((ym) => window.__financas.S.transactions.find((t) => t.description === 'Fatura escolhida')?.invoice_month === ym, anterior);
+await go('#/cartoes'); await page.click(`[data-action=edit-card][data-id="${cardF.id}"]`);
+await page.fill('#c-close', String(cardF.closing_day === 28 ? 27 : cardF.closing_day + 1)); await page.click('#c-save'); await page.waitForTimeout(300);
+assert.equal((await S()).transactions.find((t) => t.description === 'Fatura escolhida').invoice_month, anterior, 'mudar o fechamento mantém a fatura escolhida');
+console.log('v1.0.11: ok (escolher a fatura)', { padrao, anterior, parc });
 console.log('ERROS:', errors);
 await browser.close();

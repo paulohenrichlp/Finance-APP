@@ -50,6 +50,7 @@ O ponto ao lado da engrenagem mostra a sincronização: verde = em dia, amarelo 
 
 - **Valores** são guardados em centavos inteiros (sem erro de arredondamento). No campo de valor, digite só os números: `4590` vira R$ 45,90.
 - **Fatura do cartão**: compras **antes** do dia de fechamento entram na fatura do mês; a partir do dia de fechamento vão para a fatura seguinte. Se o vencimento for depois do fechamento, vence no mesmo mês; senão, no mês seguinte.
+- **Escolher a fatura**: ao lançar no cartão, o campo **Fatura** já vem com a fatura certa pela data, mas dá para trocar pelas duas anteriores ou pela próxima (útil quando o banco fecha a fatura num dia diferente). A data da compra não muda. No parcelado, a 1ª parcela vai na fatura escolhida e as outras nas seguintes. Ao tocar em + dentro de uma fatura, ela já vem escolhida.
 - **Parcelado** em N vezes cria N lançamentos, um em cada fatura. Centavos que sobram ficam na 1ª parcela.
 - **Mês da compra no cartão**: a compra conta no mês em que a fatura **vence**. Ex.: compra em 20/12 que entra na fatura que vence em 12/01 aparece nas despesas de janeiro (Lançamentos, Início e Relatórios). O item continua mostrando a data da compra.
 - **Despesa no cartão** não mexe no saldo da conta. O saldo cai quando você registra o **pagamento da fatura**, que não é contado de novo como despesa nos relatórios.

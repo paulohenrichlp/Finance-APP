@@ -229,6 +229,27 @@ test('relatórios: pagamento de fatura não é despesa; compra no cartão é', (
   assert.deepEqual(evo.map((e) => e.ym), ['2026-10', '2026-11', '2026-12']);
 });
 
+test('escolha da fatura no lançamento do cartão', () => {
+  // card: fecha dia 5, vence 12. Compra em 14/12 → fatura 2027-01 (padrão).
+  const ch = C.invoiceChoices(card, '2026-12-14', null, '2026-12-14');
+  assert.deepEqual(ch.map((x) => x.ym), ['2026-11', '2026-12', '2027-01', '2027-02']);
+  assert.deepEqual(ch.filter((x) => x.isDefault).map((x) => x.ym), ['2027-01']);
+  assert.deepEqual(ch.filter((x) => x.isOpen).map((x) => x.ym), ['2027-01']);
+  assert.equal(ch[1].due, '2026-12-12'); assert.equal(ch[1].closing, '2026-12-05');
+  // edição de um lançamento que está numa fatura fora da janela: ela continua na lista
+  assert.ok(C.invoiceChoices(card, '2026-12-14', '2026-08', '2026-12-14').some((x) => x.ym === '2026-08'));
+  let n = 0; const newId = () => 'id' + (++n);
+  const base = { type: 'expense', amount: 9000, date: '2026-12-14', card_id: 'c1' };
+  // à vista, fatura escolhida à mão
+  assert.equal(C.buildTransactions(base, { card, newId, invoiceMonth: '2026-12' })[0].invoice_month, '2026-12');
+  // parcelado: 1ª na escolhida, seguintes nas seguintes
+  assert.deepEqual(C.buildTransactions(base, { installments: 3, card, newId, invoiceMonth: '2026-12' }).map((x) => x.invoice_month), ['2026-12', '2027-01', '2027-02']);
+  // repetido: idem
+  assert.deepEqual(C.buildTransactions(base, { repeatMonths: 2, card, newId, invoiceMonth: '2026-11' }).map((x) => x.invoice_month), ['2026-11', '2026-12']);
+  // sem escolha: segue a data
+  assert.equal(C.buildTransactions(base, { card, newId })[0].invoice_month, '2027-01');
+});
+
 test('objetivos: ordem por prazo (sem prazo no fim) e somatório', () => {
   const goals = [
     { id: 'g1', name: 'Carro', target_amount: 100000 },                        // sem prazo
