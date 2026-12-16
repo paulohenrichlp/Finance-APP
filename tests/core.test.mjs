@@ -229,6 +229,28 @@ test('relatórios: pagamento de fatura não é despesa; compra no cartão é', (
   assert.deepEqual(evo.map((e) => e.ym), ['2026-10', '2026-11', '2026-12']);
 });
 
+test('memória da descrição: sugestões e categoria da última vez', () => {
+  const txs = [
+    { id: '1', type: 'expense', description: 'Mercado Extra', category_id: 'food', date: '2026-12-01' },
+    { id: '2', type: 'expense', description: 'Padaria', category_id: 'food', date: '2026-12-10' },
+    { id: '3', type: 'expense', description: 'mercado extra', category_id: 'casa', date: '2026-12-12' }, // mais recente: vale esta categoria
+    { id: '4', type: 'expense', description: 'Supermercado', category_id: 'food', date: '2026-12-05' },
+    { id: '5', type: 'income', description: 'Salário', category_id: 'sal', date: '2026-12-05' },
+    { id: '6', type: 'expense', description: 'Farmácia', category_id: 'saude', date: '2026-12-15', deleted_at: '2026-12-15' },
+    { id: '7', type: 'transfer', description: 'Transferência', date: '2026-12-16' },
+    { id: '8', type: 'expense', description: '   ', date: '2026-12-16' },
+  ];
+  // sem texto: as mais recentes, sem repetir, sem excluídas/transferências/vazias
+  assert.deepEqual(C.descriptionSuggestions(txs, { type: 'expense' }).map((x) => x.description), ['mercado extra', 'Padaria', 'Supermercado']);
+  // com texto: ignora acento e maiúscula; as que começam com o texto vêm antes
+  assert.deepEqual(C.descriptionSuggestions(txs, { type: 'expense', query: 'MERC' }).map((x) => x.description), ['mercado extra', 'Supermercado']);
+  assert.deepEqual(C.descriptionSuggestions(txs, { type: 'income', query: 'salario' }).map((x) => x.category_id), ['sal']);
+  assert.equal(C.descriptionSuggestions(txs, { type: 'expense', limit: 1 }).length, 1);
+  assert.equal(C.categoryForDescription(txs, 'expense', 'Mercado Extra'), 'casa', 'categoria da última vez');
+  assert.equal(C.categoryForDescription(txs, 'expense', 'Merc'), null, 'só com a descrição completa');
+  assert.equal(C.categoryForDescription(txs, 'expense', 'farmacia'), null, 'excluída não conta');
+});
+
 test('escolha da fatura no lançamento do cartão', () => {
   // card: fecha dia 5, vence 12. Compra em 14/12 → fatura 2027-01 (padrão).
   const ch = C.invoiceChoices(card, '2026-12-14', null, '2026-12-14');

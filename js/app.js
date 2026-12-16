@@ -2,7 +2,7 @@ import * as C from './core.js';
 import * as DB from './db.js';
 import * as Sync from './sync.js';
 
-const VERSION = '1.0.11';
+const VERSION = '1.0.12';
 const S = { accounts: [], categories: [], cards: [], transactions: [], goals: [], goal_entries: [] };
 // hide: valores ocultos (olho). Fica salvo: o app reabre do jeito que foi deixado.
 const HIDE_KEY = 'financas.hideValues';
@@ -364,8 +364,6 @@ function renderTransactions() {
   if (q) txs = txs.filter((t) => [t.description, t.notes, catOf(t.category_id).name, accName(t.account_id), cardName(t.card_id)]
     .some((s) => String(s || '').toLowerCase().includes(q)));
   txs.sort((a, b) => b.date.localeCompare(a.date) || (b.created_at || '').localeCompare(a.created_at || ''));
-  const groups = new Map();
-  for (const t of txs) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
   const mt = C.monthTotals(S.transactions, ui.month, S.cards);
   const chip = (k, l) => `<button class="chip ${ui.txFilter === k ? 'on' : ''}" data-action="tx-filter" data-k="${k}">${l}</button>`;
 
@@ -377,11 +375,18 @@ function renderTransactions() {
   </div>
   <input class="search" id="tx-search" type="search" placeholder="Buscar descrição, categoria, conta…" value="${esc(ui.search)}">
   <div class="chips" style="margin-bottom:6px">${chip('all', 'Todos')}${chip('expense', 'Despesas')}${chip('income', 'Receitas')}${chip('card', 'Cartão')}${chip('transfer', 'Transferências')}${chip('pending', 'Pendentes')}</div>
-  <div id="tx-groups">${groups.size ? [...groups].map(([d, list]) => {
+  <div id="tx-groups">${txs.length ? dayGroups(txs) : `<div class="empty">Nenhum lançamento${q || f !== 'all' ? ' com esse filtro' : ' neste mês'}.</div>`}</div>`;
+}
+
+// Lista separada por dia (Lançamentos e fatura): cabeçalho com a data e o saldo do dia. txs já ordenados.
+function dayGroups(txs) {
+  const groups = new Map();
+  for (const t of txs) { if (!groups.has(t.date)) groups.set(t.date, []); groups.get(t.date).push(t); }
+  return [...groups].map(([d, list]) => {
     const net = list.reduce((s, t) => s + (t.type === 'income' ? t.amount : t.type === 'transfer' ? 0 : -t.amount), 0);
     return `<div class="day-h"><span>${dayLabel(d)}</span><span>${brl(net, { sign: true })}</span></div>
       <div class="card" style="padding:2px 12px"><ul class="list">${list.map(txRow).join('')}</ul></div>`;
-  }).join('') : `<div class="empty">Nenhum lançamento${q || f !== 'all' ? ' com esse filtro' : ' neste mês'}.</div>`}</div>`;
+  }).join('');
 }
 
 function renderCards() {
@@ -414,7 +419,7 @@ function renderInvoice(cardId, ym) {
   if (!c) return '<div class="empty">Cartão não encontrado.</div>';
   ym = ym || C.invoiceMonthFor(c, today());
   const inv = C.invoiceSummary(c, ym, S.transactions);
-  const items = inv.items.sort((a, b) => b.date.localeCompare(a.date));
+  const items = inv.items.sort((a, b) => b.date.localeCompare(a.date) || (b.created_at || '').localeCompare(a.created_at || ''));
   const pays = live(S.transactions).filter((t) => t.type === 'card_payment' && t.card_id === c.id && t.invoice_month === ym);
   return `<div class="month-nav">
     <button data-action="go" data-href="#/fatura/${c.id}/${C.addMonthsYm(ym, -1)}" aria-label="Fatura anterior">‹</button>
@@ -427,7 +432,7 @@ function renderInvoice(cardId, ym) {
     ${inv.remaining > 0 ? `<button class="btn block" style="margin-top:10px" data-action="pay-invoice" data-card="${c.id}" data-ym="${ym}">Pagar fatura</button>` : ''}
   </div>
   ${pays.length ? `<div class="card" style="padding:2px 12px"><ul class="list">${pays.map(txRow).join('')}</ul></div>` : ''}
-  <div class="card" style="padding:2px 12px"><ul class="list">${items.map(txRow).join('') || '<li class="muted">Nenhuma compra nesta fatura.</li>'}</ul></div>
+  ${dayGroups(items) || '<div class="card" style="padding:2px 12px"><ul class="list"><li class="muted">Nenhuma compra nesta fatura.</li></ul></div>'}
   <button class="btn ghost block" style="margin-bottom:10px" data-action="new-refund" data-card="${c.id}" data-ym="${ym}">↩︎ Lançar estorno</button>
   <a href="#/cartoes" class="btn ghost block">‹ Voltar aos cartões</a>`;
 }
@@ -682,8 +687,9 @@ function txForm(existing, preset = {}) {
     ${editing || refund ? '' : `<div class="seg" id="f-type">
       <button type="button" data-t="expense">Despesa</button><button type="button" data-t="income">Receita</button><button type="button" data-t="transfer">Transferência</button></div>`}
     <input class="amount-input" id="f-amount" inputmode="numeric" autocomplete="off" aria-label="Valor" data-cents="${f.amount || 0}">
-    <div id="f-cat-wrap" class="field"><label>Categoria</label><div class="cat-grid" id="f-cats"></div></div>
-    <div class="field"><label>Descrição</label><input id="f-desc" value="${esc(f.description)}" placeholder="Opcional" maxlength="120"></div>
+    <div class="field"><label>Descrição</label><input id="f-desc" value="${esc(f.description)}" placeholder="Opcional" maxlength="120" autocomplete="off" enterkeyhint="done">
+      <div class="sugs hidden" id="f-sugs"></div></div>
+    <div id="f-cat-wrap" class="field"><label>Categoria</label><select id="f-cat"></select></div>
     <div id="f-src-wrap" class="field"><label id="f-src-label">Pago com</label><select id="f-src"></select></div>
     <div id="f-inv-wrap" class="field hidden"><label>Fatura</label><select id="f-inv"></select></div>
     <div id="f-to-wrap" class="field"><label>Para a conta</label><select id="f-to">${activeAccounts().map((x) => `<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select></div>
@@ -741,17 +747,42 @@ function txForm(existing, preset = {}) {
         rep.classList.toggle('hidden', Number($('#f-inst', sh).value) > 1);
       }
       if (!isT) {
-        $('#f-cats', sh).innerHTML = cats(f.type).map((c) => `<button type="button" data-id="${c.id}" class="${c.id === f.category_id ? 'on' : ''}">
-          <span>${esc(c.icon)}</span>${esc(c.name)}</button>`).join('') || '<span class="small muted">Crie categorias em Ajustes</span>';
+        const list = cats(f.type);
+        $('#f-cat', sh).innerHTML = `<option value="">${list.length ? 'Escolha a categoria' : 'Crie categorias em Ajustes'}</option>`
+          + list.map((c) => `<option value="${c.id}">${esc(c.icon)} ${esc(c.name)}</option>`).join('');
+        $('#f-cat', sh).value = f.category_id || '';
       }
     };
     sh.querySelectorAll('#f-type button').forEach((b) => b.addEventListener('click', () => {
-      if (f.type !== b.dataset.t) { f.type = b.dataset.t; f.category_id = null; accountForIncome(); }
+      if (f.type !== b.dataset.t) { f.type = b.dataset.t; f.category_id = null; catManual = false; accountForIncome(); }
       refresh();
     }));
-    $('#f-cats', sh).addEventListener('click', (e) => {
-      const b = e.target.closest('button'); if (!b) return;
-      f.category_id = b.dataset.id; refresh();
+    $('#f-cat', sh).addEventListener('change', (e) => { f.category_id = e.target.value || null; catManual = !!f.category_id; });
+    // Memória da descrição: sugere lançamentos anteriores e traz a categoria usada da última vez.
+    const descIn = $('#f-desc', sh), sugs = $('#f-sugs', sh);
+    let catManual = !!f.category_id;
+    const showSugs = () => {
+      if (f.type === 'transfer') { sugs.classList.add('hidden'); return; }
+      const list = C.descriptionSuggestions(S.transactions, { type: f.type, query: descIn.value, limit: 5 })
+        .filter((x) => x.description !== descIn.value.trim() || !f.category_id);
+      sugs.innerHTML = list.map((x) => { const ct = x.category_id ? byId('categories', x.category_id) : null;
+        return `<button type="button" class="sug" data-d="${esc(x.description)}" data-c="${x.category_id || ''}">${ct ? esc(ct.icon) + ' ' : ''}${esc(x.description)}</button>`; }).join('');
+      sugs.classList.toggle('hidden', !list.length);
+    };
+    const catFromMemory = () => {
+      if (catManual || f.type === 'transfer') return;
+      const id = C.categoryForDescription(S.transactions, f.type, descIn.value);
+      if (id && cats(f.type).some((x) => x.id === id)) { f.category_id = id; $('#f-cat', sh).value = id; }
+    };
+    descIn.addEventListener('focus', showSugs);
+    descIn.addEventListener('input', () => { showSugs(); catFromMemory(); });
+    descIn.addEventListener('blur', () => setTimeout(() => sugs.classList.add('hidden'), 200));
+    sugs.addEventListener('pointerdown', (e) => e.preventDefault()); // mantém o foco ao tocar na sugestão
+    sugs.addEventListener('click', (e) => {
+      const b = e.target.closest('.sug'); if (!b) return;
+      descIn.value = b.dataset.d;
+      if (b.dataset.c && cats(f.type).some((x) => x.id === b.dataset.c)) { f.category_id = b.dataset.c; catManual = true; $('#f-cat', sh).value = b.dataset.c; }
+      sugs.classList.add('hidden'); descIn.blur();
     });
     $('#f-src', sh).addEventListener('change', (e) => { f.source = e.target.value; invManual = false; refresh(); });
     $('#f-inv', sh).addEventListener('change', (e) => { f.invoice_month = e.target.value; invManual = true; });

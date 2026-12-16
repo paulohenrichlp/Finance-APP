@@ -250,6 +250,37 @@ export function projectedBalance({ accounts, cards, transactions, endDate, today
   return { current, toReceive, toPay, invoices, predicted: current + toReceive - toPay - invoices };
 }
 
+// ---------- Memória de descrições ----------
+const normText = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+/**
+ * Sugestões para o campo Descrição: descrições já usadas no mesmo tipo (despesa/receita),
+ * sem repetir, das mais recentes para as mais antigas, cada uma com a categoria da última vez.
+ * Com texto digitado: só as que contêm o texto (sem acento/maiúscula), as que começam com ele primeiro.
+ */
+export function descriptionSuggestions(transactions, { type, query = '', limit = 5 } = {}) {
+  const q = normText(query);
+  const recent = transactions.filter((t) => alive(t) && t.type === type && t.type !== 'transfer' && normText(t.description))
+    .sort((a, b) => (b.date || '').localeCompare(a.date || '') || (b.created_at || '').localeCompare(a.created_at || ''));
+  const seen = new Set(), starts = [], contains = [];
+  for (const t of recent) {
+    const k = normText(t.description);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    if (q && !k.includes(q)) continue;
+    (q && !k.startsWith(q) ? contains : starts).push({ description: t.description.trim(), category_id: t.category_id || null });
+  }
+  return starts.concat(contains).slice(0, limit);
+}
+
+/** Categoria usada da última vez com exatamente essa descrição (sem acento/maiúscula), ou null. */
+export function categoryForDescription(transactions, type, description) {
+  const k = normText(description);
+  if (!k) return null;
+  const hit = descriptionSuggestions(transactions, { type, query: description, limit: 50 }).find((s) => normText(s.description) === k);
+  return hit?.category_id || null;
+}
+
 // ---------- Relatórios ----------
 // Transferências e pagamentos de fatura NÃO contam como receita/despesa (a despesa já foi contada na compra).
 

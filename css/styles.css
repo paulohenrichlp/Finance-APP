@@ -10,7 +10,7 @@
     --accent: #2dd4bf; --accent-soft: #123b37; --income: #4ade80; --expense: #f87171; --warn: #fbbf24; }
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-html, body { margin: 0; background: var(--bg); color: var(--text);
+html, body { margin: 0; background: var(--bg); color: var(--text); overflow-x: hidden;
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; }
 body { padding-top: calc(var(--topbar-h) + var(--safe-top)); padding-bottom: calc(var(--tabbar-h) + var(--safe-bottom) + 16px);
   overscroll-behavior-y: none; min-height: 100vh; min-height: 100dvh; } /* página nunca menor que a tela: barras fixas não "sobem" */
@@ -129,7 +129,17 @@ button.stat.tap:active { opacity: .6; }
 .sheet-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.4); z-index: 20; }
 .sheet { position: fixed; z-index: 21; left: 0; right: 0; bottom: 0; max-height: calc(100dvh - var(--safe-top) - 20px); overflow-y: auto;
   background: var(--card); border-radius: 20px 20px 0 0; padding: 8px 16px calc(16px + var(--safe-bottom));
-  max-width: 640px; margin: 0 auto; animation: up .2s ease-out; -webkit-overflow-scrolling: touch; }
+  max-width: 640px; margin: 0 auto; animation: up .2s ease-out; -webkit-overflow-scrolling: touch;
+  overflow-x: hidden; overscroll-behavior: contain; touch-action: pan-y; } /* só rola na vertical */
+.sheet * { min-width: 0; }
+.sheet input, .sheet select, .sheet textarea { max-width: 100%; }
+.sheet select { text-overflow: ellipsis; }
+/* iPhone: campo de data tem largura própria e estoura a folha; sem a aparência nativa ele respeita os 100% */
+.sheet input[type=date] { -webkit-appearance: none; appearance: none; display: block; min-height: 44px; text-align: left; }
+.sugs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.sug { border: 1px solid var(--line); background: var(--bg); border-radius: 99px; padding: 6px 12px; font-size: 14px; cursor: pointer;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sug:active { background: var(--accent-soft); border-color: var(--accent); }
 @keyframes up { from { transform: translateY(40px); opacity: .4; } }
 .sheet .grab { width: 40px; height: 5px; border-radius: 9px; background: var(--line); margin: 4px auto 10px; }
 .sheet-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }

@@ -9,6 +9,7 @@ let lastDialog = ''; page.on('dialog', (d) => { lastDialog = d.message(); d.acce
 const shot = (n) => page.screenshot({ path: `/tmp/${n}.png` });
 const sel = async (s) => page.locator(s).first();
 // Zera o campo direto: o app move o cursor para o fim ao focar, o que faz o fill() do Playwright acrescentar em vez de trocar.
+const pickCat = async (name) => { const v = await page.locator('#f-cat option', { hasText: name }).first().getAttribute('value'); await page.selectOption('#f-cat', v); };
 const typeAmount = async (id, digits) => {
   await page.waitForTimeout(300); // deixa terminar o foco automático do formulário (250 ms)
   await page.locator(id).evaluate((el) => { el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); });
@@ -26,7 +27,7 @@ await page.waitForSelector('text=Saldo atual');
 // 1) despesa simples na conta
 await page.click('#btn-add');
 await typeAmount('#f-amount', '4590');
-await page.click('#f-cats button:has-text("Alimentação")');
+await pickCat('Alimentação');
 await shot('02-novo-lancamento');
 await page.click('#f-save');
 await page.waitForSelector('text=Lançamento salvo');
@@ -46,7 +47,7 @@ await page.click('#btn-add');
 await typeAmount('#f-amount', '120000');
 await page.selectOption('#f-src', { label: '💳 Nubank' });
 await page.selectOption('#f-inst', '3');
-await page.click('#f-cats button:has-text("Compras")');
+await pickCat('Compras');
 await page.fill('#f-desc', 'Celular');
 await page.click('#f-save');
 await page.waitForSelector('text=3 lançamentos criados');
@@ -60,7 +61,7 @@ console.log('cartões:', (await page.locator('main').innerText()).replace(/\n+/g
 await page.click('#btn-add');
 await page.click('#f-type button[data-t=income]');
 await typeAmount('#f-amount', '850000');
-await page.click('#f-cats button:has-text("Salário")');
+await pickCat('Salário');
 await page.click('#f-save'); await page.waitForSelector('text=Lançamento salvo');
 await page.click('#btn-add');
 await page.click('#f-type button[data-t=transfer]');
@@ -479,5 +480,48 @@ await go('#/cartoes'); await page.click(`[data-action=edit-card][data-id="${card
 await page.fill('#c-close', String(cardF.closing_day === 28 ? 27 : cardF.closing_day + 1)); await page.click('#c-save'); await page.waitForTimeout(300);
 assert.equal((await S()).transactions.find((t) => t.description === 'Fatura escolhida').invoice_month, anterior, 'mudar o fechamento mantém a fatura escolhida');
 console.log('v1.0.11: ok (escolher a fatura)', { padrao, anterior, parc });
+// 20) v1.0.12: fatura por data, folha só na vertical, categoria em lista e memória da descrição
+const cardG = (await S()).cards.find((c) => !c.deleted_at);
+const invG = await page.evaluate((c) => window.__financas.C.invoiceMonthFor(c, window.__financas.C.todayStr()), cardG);
+await go(`#/fatura/${cardG.id}/${invG}`);
+const diasFatura = await page.locator('main .day-h').count();
+const datasFatura = await page.evaluate(([c, ym]) => new Set(window.__financas.C.invoiceSummary(c, ym, window.__financas.S.transactions).items.map((t) => t.date)).size, [cardG, invG]);
+assert.equal(diasFatura, datasFatura, 'fatura separada por data');
+assert.ok(diasFatura > 0);
+await shot('20-fatura-por-dia');
+// formulário: descrição antes da categoria, categoria é uma lista
+await go('#/lancamentos'); await page.click('[data-k=expense]'); await page.click('#btn-add');
+const ordemCampos = await page.evaluate(() => { const d = document.querySelector('#f-desc'), c = document.querySelector('#f-cat');
+  return !!(d.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING) && c.tagName; });
+assert.equal(ordemCampos, 'SELECT', 'categoria é lista e vem depois da descrição');
+// a folha não rola para os lados
+await page.selectOption('#f-src', { index: (await page.locator('#f-src option').count()) - 1 }); await page.waitForTimeout(100); // cartão: aparece o seletor de fatura (texto longo)
+const larguras = await page.evaluate(() => { const sh = document.querySelector('#sheet'); return [sh.scrollWidth, sh.clientWidth, getComputedStyle(sh).overflowX]; });
+assert.ok(larguras[0] <= larguras[1], 'nada mais largo que a folha: ' + larguras);
+assert.equal(larguras[2], 'hidden');
+// memória: lança "Mercadinho" com Alimentação
+await page.selectOption('#f-src', { index: 0 });
+await typeAmount('#f-amount', '3210'); await page.fill('#f-desc', 'Mercadinho'); await pickCat('Alimentação'); await page.click('#f-save');
+await page.waitForFunction(() => window.__financas.S.transactions.some((t) => t.description === 'Mercadinho'));
+const catAlim = (await S()).transactions.find((t) => t.description === 'Mercadinho').category_id;
+// digitar parte mostra a sugestão; tocar preenche descrição e categoria
+await go('#/lancamentos'); await page.click('[data-k=expense]'); await page.click('#btn-add');
+await page.click('#f-desc'); await page.keyboard.type('mercad');
+await page.waitForSelector('#f-sugs .sug:has-text("Mercadinho")');
+await shot('20-sugestoes');
+await page.click('#f-sugs .sug:has-text("Mercadinho")');
+assert.equal(await page.inputValue('#f-desc'), 'Mercadinho');
+assert.equal(await page.inputValue('#f-cat'), catAlim, 'sugestão traz a categoria');
+assert.ok(await page.locator('#f-sugs').isHidden(), 'sugestões somem depois de escolher');
+await page.click('#sheet [data-action=close-sheet]'); await page.waitForTimeout(300);
+// digitar a descrição inteira já escolhe a categoria (sem passar por cima de escolha manual)
+await page.click('#btn-add'); await page.click('#f-desc'); await page.keyboard.type('MERCADINHO');
+assert.equal(await page.inputValue('#f-cat'), catAlim, 'descrição completa traz a categoria');
+await page.click('#sheet [data-action=close-sheet]'); await page.waitForTimeout(300);
+await page.click('#btn-add'); await pickCat('Compras'); const catCompras = await page.inputValue('#f-cat');
+await page.click('#f-desc'); await page.keyboard.type('Mercadinho');
+assert.equal(await page.inputValue('#f-cat'), catCompras, 'não troca a categoria escolhida à mão');
+await page.click('#sheet [data-action=close-sheet]'); await page.waitForTimeout(300);
+console.log('v1.0.12: ok (fatura por dia, folha fixa, categoria em lista, memória)', { diasFatura });
 console.log('ERROS:', errors);
 await browser.close();
